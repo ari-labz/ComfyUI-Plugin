@@ -1,33 +1,40 @@
 /// <summary>generate_image: draws one picture with ComfyUI, saves it to the conversation's scratchpad and hands it to Ari's vision, so she
 /// checks it against what she asked for before anyone sees it. present_image (built into ARI) then shows it to the owner.</summary>
 [Tool("generate_image",
-      "Generate a picture with Stable Diffusion and save it to the scratchpad. Only when the user asks for a picture to be made or drawn. " +
-      "You see the result first, the user doesn't: check it against every concrete detail in your prompt (subject, count, pose, features, " +
-      "setting, style). If one is wrong, call generate_image again with that one thing changed, with no reply text in between: they never saw it. " +
-      "Once it matches, call present_image with the saved filename. Never present a picture you haven't looked at. Never write " +
-      "'Generating…' first, and don't narrate rejected attempts. To work from a picture the user attached, pass it in reference_images.",
+      "Draw one picture with Stable Diffusion (SDXL) and save it to the scratchpad. Only when the user asks for a picture. " +
+      "It is a picture model, not a writer: write the prompt as short comma-separated tags (about 15-40 words), never sentences or explanations. " +
+      "It can't spell: never ask it for words, names or logos with exact text; say so and offer to lay the text out with code instead. " +
+      "One call, one look: you see the result first, the user doesn't. Check it against each tag; if one detail is wrong, change only the tags for that " +
+      "detail and call again (no reply text in between). Make pictures one at a time so each try learns from the last. When it matches, call present_image " +
+      "with the saved filename. Never present a picture you haven't looked at, and don't narrate rejected attempts.",
       Access = ToolAccess.Write, TimeoutSeconds = 600)]
 public class GenerateImage : Tool
 {
-    [Param("What to draw. Lead with the main subject, then pose or action, setting, lighting, art style, mood. Name colours, materials and framing instead of words like 'beautiful'.")]
+    [Param("Tags, most important first, comma-separated: subject and count (1girl, red fox, old lighthouse), key features, pose or action, setting, " +
+           "lighting, framing (close-up, full body, wide shot), style (anime, photo, watercolor, flat vector). Start with \"masterpiece, best quality\" for anime, " +
+           "\"photo, realistic, detailed\" for photos. Example: \"masterpiece, best quality, 1girl, silver hair, blue eyes, black hoodie, sitting on rooftop, " +
+           "night city, neon lights, from side\". Concrete nouns and colours beat adjectives like 'beautiful' or 'stunning'; no sentences, no 'please', no quotes.")]
     public string Prompt = "";
 
-    [Param("What to avoid, e.g. \"blurry, bad anatomy, bad hands, watermark, low quality\".", Optional = true)]
+    [Param("Tags to avoid, short: \"lowres, bad anatomy, bad hands, blurry, watermark, text\". Add the specific thing that went wrong last time " +
+           "(e.g. \"extra fingers\", \"person\"). Keep it under about 20 tags; a long list weakens it.", Optional = true)]
     public string NegativePrompt = "";
 
-    [Param("Filenames of pictures in the scratchpad to start from (img2img), e.g. [\"photo.png\"]. Only the first is used. Keep the same one across retries so the subject doesn't drift.", Optional = true)]
+    [Param("A picture to start from (img2img): a file the user attached or one you made, e.g. [\"photo.png\"]. Only the first is used. " +
+           "Use it whenever the user gives a picture to work from. Keep the same starting picture across retries, or the result drifts further each time.", Optional = true)]
     public List<string> ReferenceImages = new();
 
-    [Param("How far to move from the reference: 1.0 ignores it, 0.5 is halfway, 0.3 stays close. Default 0.75 with a reference.", Optional = true)]
+    [Param("With a starting picture, how much to change it: 0.2-0.35 keeps the layout and only touches up; 0.45-0.6 restyles but keeps the shapes; " +
+           "0.7-0.85 keeps only the rough composition. Default 0.75. Move in steps of about 0.1 between tries.", Optional = true)]
     public double Denoise = -1;
 
-    [Param("Width in pixels, a multiple of 64. Leave out for the default.", Optional = true)]
+    [Param("Width in pixels, a multiple of 64. SDXL works best near 1024x1024 in total: 1216x832 for landscape, 832x1216 for portrait. Leave out for square.", Optional = true)]
     public int Width;
 
     [Param("Height in pixels, a multiple of 64. Leave out for the default.", Optional = true)]
     public int Height;
 
-    [Param("Denoising steps, 10-50. More is slower and finer. Leave out for the default.", Optional = true)]
+    [Param("Steps, 20-35. Leave out for the default; more rarely fixes a wrong picture, a better prompt does.", Optional = true)]
     public int Steps;
 
     public override string? OnValidate() => string.IsNullOrWhiteSpace(Prompt) ? "Error: 'prompt' is required." : null;
