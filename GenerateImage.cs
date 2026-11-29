@@ -16,6 +16,12 @@ public class GenerateImage : Tool
            "night city, neon lights, from side\". Concrete nouns and colours beat adjectives like 'beautiful' or 'stunning'; no sentences, no 'please', no quotes.")]
     public string Prompt = "";
 
+    [Param("Which model to draw with, by name from the list in this tool's description. Pick the one whose note fits the request. Leave out for the first (default).", Optional = true)]
+    public string Model = "";
+
+    [Param("Only true when the owner, in this conversation, plainly asked for something the plugin's Always avoid list blocks. Never on your own initiative.", Optional = true)]
+    public bool LiftAvoid;
+
     [Param("Tags to avoid, short: \"lowres, bad anatomy, bad hands, blurry, watermark, text\". Add the specific thing that went wrong last time " +
            "(e.g. \"extra fingers\", \"person\"). Keep it under about 20 tags; a long list weakens it.", Optional = true)]
     public string NegativePrompt = "";
@@ -39,6 +45,11 @@ public class GenerateImage : Tool
 
     public override string? OnValidate() => string.IsNullOrWhiteSpace(Prompt) ? "Error: 'prompt' is required." : null;
 
+    /// <summary>The installed models and what each is good at, so Ari can choose.</summary>
+    public override string? DescriptionExtra => ComfyUIPlugin.Current is { State: PluginState.Running, Models.Count: > 0 } p
+        ? "Models (pass the name in model): " + string.Join("; ", p.Models.Select((m, i) => $"{m.Name}{(i == 0 ? " (default)" : "")}" + (m.About.Length > 0 ? $": {m.About}" : ""))) + "."
+        : null;
+
     public override async Task<string> Run()
     {
         if (ComfyUIPlugin.Current is not { State: PluginState.Running } plugin)
@@ -58,10 +69,16 @@ public class GenerateImage : Tool
         (int defaultWidth, int defaultHeight) = plugin.Size;
         int width  = Width  > 0 ? ComfyUIPlugin.Snap(Width)  : defaultWidth;
         int height = Height > 0 ? ComfyUIPlugin.Snap(Height) : defaultHeight;
-        int steps  = Steps  > 0 ? Math.Clamp(Steps, 1, 150) : plugin.Steps;
+        if (plugin.FindModel(Model) is not { } model)
+            return $"Error: there is no model called \"{Model}\". Models: {string.Join(", ", plugin.Models.Select(m => m.Name))}.";
+        int steps  = Steps  > 0 ? Math.Clamp(Steps, 1, 150) : model.Steps ?? plugin.Steps;
+        // The Always avoid list goes on every picture; only the owner, in the app, can have it lifted, and only if the setting allows.
+        bool lift = LiftAvoid && plugin.MayLift && IsAdmin;
+        string negative = NegativePrompt.Trim();
+        if (!lift && plugin.Avoid.Length > 0) negative = negative.Length > 0 ? $"{plugin.Avoid}, {negative}" : plugin.Avoid;
         double denoise = Denoise >= 0 ? Math.Clamp(Denoise, 0.05, 1.0) : 0.75;
 
-        byte[] png = await ComfyRunner.Draw(plugin, Prompt.Trim(), NegativePrompt.Trim(), steps, width, height, reference, denoise, Cancelled);
+        byte[] png = await ComfyRunner.Draw(plugin, model, Prompt.Trim(), negative, steps, width, height, reference, denoise, Cancelled);
 
         string filename = $"ari-{DateTime.UtcNow:yyyyMMdd-HHmmss-fff}.png";
         await File.WriteAllBytesAsync(Path.Combine(ScratchpadFolder, filename), png, Cancelled);

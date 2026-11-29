@@ -23,6 +23,8 @@ public class ComfyUIPlugin : ScriptPlugin
         new("size", "Picture size", PluginSettingType.Text, "Width x height in pixels, multiples of 64. Empty: 1024x1024.", "1024x1024"),
         new("cfg", "Prompt strength (CFG)", PluginSettingType.Text, "How closely pictures follow the prompt. Empty: 7.", "7"),
         new("sampler", "Sampler and scheduler", PluginSettingType.Text, "ComfyUI's sampler name and scheduler, separated by a space. Empty: euler normal.", "euler normal"),
+        new("avoid", "Always avoid", PluginSettingType.Text, "Tags added to every picture's negative prompt, so they never appear unless the owner lifts them for one picture (see the next setting). Empty: nothing extra.", ""),
+        new("allow_lift", "Owner may lift Always avoid", PluginSettingType.Toggle, "On: when the owner, chatting in the app, asks for something the Always avoid list blocks, Ari may draw that one picture without it. Never for guests or chat services."),
         new("idle", "Unload after (minutes)", PluginSettingType.Text, "Stop ComfyUI after this long without a picture, to free its memory. 0 keeps it loaded. Empty: 10.", "10"),
     ];
 
@@ -57,6 +59,41 @@ public class ComfyUIPlugin : ScriptPlugin
     internal double Cfg       => double.TryParse(Text("cfg"), System.Globalization.NumberStyles.Float, System.Globalization.CultureInfo.InvariantCulture, out double c) ? Math.Clamp(c, 1, 30) : 7;
     internal string Sampler   => Text("sampler").Split(' ', StringSplitOptions.RemoveEmptyEntries) is { Length: > 0 } p ? p[0] : "euler";
     internal string Scheduler => Text("sampler").Split(' ', StringSplitOptions.RemoveEmptyEntries) is { Length: > 1 } p ? p[1] : "normal";
+    internal string Avoid => Text("avoid").Trim();
+    internal bool   MayLift => Flag("allow_lift");
+
+    /// <summary>The models Ari can choose from: models.json in the plugin's folder (name, file, family, about, and optional steps, cfg,
+    /// sampler), or, without that file, every installed checkpoint as an SDXL model. The first entry is the default.</summary>
+    internal List<ImageModel> Models { get; private set; } = [];
+    internal string ModelsFile => Path.Combine(PluginFolder, "models.json");
+
+    internal List<ImageModel> LoadModels(List<string> installed)
+    {
+        List<ImageModel> list = [];
+        if (File.Exists(ModelsFile))
+        {
+            JsonArray? arr = JsonNode.Parse(File.ReadAllText(ModelsFile)) as JsonArray ?? throw new Exception($"{ModelsFile} should be a JSON list of models.");
+            foreach (JsonNode? n in arr)
+            {
+                if (n is null) continue;
+                string Str(string k) => n[k]?.GetValue<string>()?.Trim() ?? "";
+                double? Num(string k) => n[k] is JsonValue v && v.TryGetValue(out double d) ? d : null;
+                ImageModel m = new(Str("name"), Str("file"), Str("family").ToLowerInvariant() is { Length: > 0 } f ? f : "sdxl", Str("about"),
+                                   (int?)Num("steps"), Num("cfg"), Str("sampler") is { Length: > 0 } sm ? sm : null);
+                if (m.Name.Length == 0 || m.File.Length == 0) throw new Exception($"Every model in {ModelsFile} needs a name and a file.");
+                list.Add(m);
+            }
+        }
+        else
+            list = installed.OrderBy(f => f.Equals(Checkpoint, StringComparison.OrdinalIgnoreCase) ? 0 : 1)   // the chosen image model first: it's the default
+                            .Select(f => new ImageModel(Path.GetFileNameWithoutExtension(f), f, "sdxl", "", null, null, null)).ToList();
+        return list;
+    }
+
+    internal ImageModel? FindModel(string? name) => string.IsNullOrWhiteSpace(name)
+        ? Models.FirstOrDefault()
+        : Models.FirstOrDefault(m => m.Name.Equals(name.Trim(), StringComparison.OrdinalIgnoreCase));
+
     internal int    IdleMinutes => int.TryParse(Text("idle"), out int m) ? Math.Max(0, m) : 10;
     internal (int W, int H) Size
     {
@@ -90,9 +127,13 @@ public class ComfyUIPlugin : ScriptPlugin
         if (wanted.Length > 0 && !models.Contains(wanted, StringComparer.OrdinalIgnoreCase))
             throw new Exception($"The image model \"{wanted}\" isn't installed. Installed: {string.Join(", ", models)}. Pick one of those, or clear the setting to use the first.");
         Checkpoint = wanted.Length > 0 ? models.First(m => m.Equals(wanted, StringComparison.OrdinalIgnoreCase)) : models[0];
+        Models = LoadModels(models);
+        // A models.json entry whose files aren't installed is left out (its family's other files are checked when it draws).
+        Models = Models.Where(m => m.Family is not ("sdxl" or "pony") || models.Contains(m.File, StringComparer.OrdinalIgnoreCase)).ToList();
+        if (Models.Count == 0) throw new Exception($"None of the models in {ModelsFile} is installed. Installed: {string.Join(", ", models)}.");
 
         if (!Remote && IdleMinutes == 0) await ComfyRunner.EnsureRunning(Folder);
-        StatusText = $"Drawing with {Path.GetFileNameWithoutExtension(Checkpoint)}" + (Remote ? " on " + BaseUrl : ComfyRunner.IsRunning ? " (loaded)" : " (loads on the first picture)");
+        StatusText = $"{Models.Count} model{(Models.Count == 1 ? "" : "s")}: {string.Join(", ", Models.Select(m => m.Name))}" + (Remote ? " on " + BaseUrl : ComfyRunner.IsRunning ? " (loaded)" : " (loads on the first picture)");
     }
 
     protected override Task OnStop()
@@ -319,8 +360,10 @@ internal static class ComfyRunner
 
     /// <summary>Draws one picture and returns its PNG bytes. With a reference image it is img2img: the reference is scaled to the size and
     /// used as the starting point, and <paramref name="denoise"/> says how far to move from it.</summary>
-    internal static async Task<byte[]> Draw(ComfyUIPlugin plugin, string prompt, string negative, int steps, int width, int height, string? reference, double denoise, CancellationToken ct)
+    internal static async Task<byte[]> Draw(ComfyUIPlugin plugin, ImageModel model, string prompt, string negative, int steps, int width, int height, string? reference, double denoise, CancellationToken ct)
     {
+        if (model.Family is not ("sdxl" or "pony"))
+            throw new Exception($"{model.Name} is a {model.Family} model, which this version of the plugin can't draw with yet.");
         if (!plugin.Remote) await EnsureRunning(plugin.Folder);
         string url = plugin.BaseUrl;
         using HttpClient http = new() { Timeout = TimeSpan.FromSeconds(60) };
@@ -339,7 +382,7 @@ internal static class ComfyRunner
         long seed = Random.Shared.NextInt64(0, long.MaxValue);
         JsonObject graph = new()
         {
-            ["1"] = Node("CheckpointLoaderSimple", new() { ["ckpt_name"] = plugin.Checkpoint }),
+            ["1"] = Node("CheckpointLoaderSimple", new() { ["ckpt_name"] = model.File }),
             ["2"] = Node("CLIPTextEncode", new() { ["text"] = prompt,   ["clip"] = Link("1", 1) }),
             ["3"] = Node("CLIPTextEncode", new() { ["text"] = negative, ["clip"] = Link("1", 1) }),
             ["6"] = Node("VAEDecode", new() { ["samples"] = Link("5", 0), ["vae"] = Link("1", 2) }),
@@ -356,7 +399,9 @@ internal static class ComfyRunner
         graph["5"] = Node("KSampler", new()
         {
             ["model"] = Link("1", 0), ["positive"] = Link("2", 0), ["negative"] = Link("3", 0), ["latent_image"] = Link("4", 0),
-            ["seed"] = seed, ["steps"] = steps, ["cfg"] = plugin.Cfg, ["sampler_name"] = plugin.Sampler, ["scheduler"] = plugin.Scheduler,
+            ["seed"] = seed, ["steps"] = steps, ["cfg"] = model.Cfg ?? plugin.Cfg,
+            ["sampler_name"] = model.Sampler?.Split(' ')[0] ?? plugin.Sampler,
+            ["scheduler"] = model.Sampler?.Split(' ') is { Length: > 1 } sp ? sp[1] : plugin.Scheduler,
             ["denoise"] = uploaded is null ? 1.0 : denoise,
         });
 
@@ -423,3 +468,6 @@ internal static class ComfyRunner
         if (p.ExitCode != 0) { string err = (await error).Trim(); throw new Exception($"Installing ComfyUI's packages failed: {(err.Length > 400 ? err[^400..] : err)}"); }
     }
 }
+
+/// <summary>One model Ari can draw with. Family decides the workflow: sdxl and pony use a checkpoint; others come in later versions.</summary>
+internal sealed record ImageModel(string Name, string File, string Family, string About, int? Steps, double? Cfg, string? Sampler);
