@@ -57,14 +57,17 @@ public class GenerateImage : Tool
 
         // A reference is looked for in the project first, then the scratchpad, where attachments land.
         string? reference = null;
-        foreach (string name in ReferenceImages.Where(n => !string.IsNullOrWhiteSpace(n)))
+        // Older ARI passes a JSON array sent as text ("[\"Xy.png\"]") through as one name, brackets and all: strip those so the file is found.
+        List<string> names = ReferenceImages.SelectMany(n => (n ?? "").Split(','))
+            .Select(n => n.Trim().Trim('[', ']').Trim().Trim('"', '\'').Trim()).Where(n => n.Length > 0).ToList();
+        foreach (string name in names)
         {
             string[] places = Path.IsPathRooted(name) ? [name] : [Path.Combine(WorkingFolder, name), Path.Combine(ScratchpadFolder, name)];
             reference = places.FirstOrDefault(File.Exists);
             if (reference is not null) break;
         }
-        if (ReferenceImages.Count > 0 && reference is null)
-            return $"Error: couldn't find {string.Join(", ", ReferenceImages)} in the project or the scratchpad.";
+        if (names.Count > 0 && reference is null)
+            return $"Error: couldn't find {string.Join(", ", names)} in the project or the scratchpad.";
 
         (int defaultWidth, int defaultHeight) = plugin.Size;
         int width  = Width  > 0 ? ComfyUIPlugin.Snap(Width)  : defaultWidth;

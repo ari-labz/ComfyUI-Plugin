@@ -29,7 +29,7 @@ Without the file, every installed checkpoint is offered, with the Image model se
 
 Image model, steps, picture size, prompt strength (CFG), sampler and scheduler, how long to keep ComfyUI loaded, and **Always avoid**: tags added to every negative prompt, which only the owner can have lifted for one picture. ComfyUI's output goes to `comfyui.log` in its folder.
 
-Needs ARI 0.13.0 or later.
+Needs ARI 0.14.0 or later.
 
 ## Packing
 
