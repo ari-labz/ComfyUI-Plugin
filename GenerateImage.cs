@@ -1,19 +1,21 @@
 /// <summary>generate_image: draws one picture with ComfyUI, saves it to the conversation's scratchpad and hands it to Ari's vision, so she
 /// checks it against what she asked for before anyone sees it. present_image (built into ARI) then shows it to the owner.</summary>
 [Tool("generate_image",
-      "Draw one picture with Stable Diffusion (SDXL) and save it to the scratchpad. Only when the user asks for a picture. " +
-      "It is a picture model, not a writer: write the prompt as short comma-separated tags (about 15-40 words), never sentences or explanations. " +
-      "It can't spell: never ask it for words, names or logos with exact text; say so and offer to lay the text out with code instead. " +
+      "Draw one picture and save it to the scratchpad. Only when the user asks for a picture. Pick the model from the list below by its note. " +
+      "How to write the prompt depends on the model's kind: sdxl and pony models want short comma-separated tags (15-40 words), never sentences, and can't spell; " +
+      "flux and qwen models want one to three plain sentences (subject, style, setting), with any exact words in double quotes, and qwen spells them correctly; " +
+      "qwen-edit changes a picture you pass in reference_images, so describe only the change and what must stay the same. " +
       "One call, one look: you see the result first, the user doesn't. Check it against each tag; if one detail is wrong, change only the tags for that " +
       "detail and call again (no reply text in between). Make pictures one at a time so each try learns from the last. When it matches, call present_image " +
       "with the saved filename. Never present a picture you haven't looked at, and don't narrate rejected attempts.",
-      Access = ToolAccess.Write, TimeoutSeconds = 600)]
+      Access = ToolAccess.Write, TimeoutSeconds = 1800)]
 public class GenerateImage : Tool
 {
-    [Param("Tags, most important first, comma-separated: subject and count (1girl, red fox, old lighthouse), key features, pose or action, setting, " +
-           "lighting, framing (close-up, full body, wide shot), style (anime, photo, watercolor, flat vector). Start with \"masterpiece, best quality\" for anime, " +
-           "\"photo, realistic, detailed\" for photos. Example: \"masterpiece, best quality, 1girl, silver hair, blue eyes, black hoodie, sitting on rooftop, " +
-           "night city, neon lights, from side\". Concrete nouns and colours beat adjectives like 'beautiful' or 'stunning'; no sentences, no 'please', no quotes.")]
+    [Param("What to draw. For sdxl/pony: tags, most important first: subject and count (1girl, red fox), features, pose, setting, lighting, framing, style; " +
+           "start with \"masterpiece, best quality\" for anime or \"photo, realistic, detailed\" for photos, e.g. \"masterpiece, best quality, 1girl, silver hair, " +
+           "black hoodie, sitting on rooftop, night city, neon lights\". For flux/qwen: plain sentences, e.g. \"A minimalist logo on black: the word \\\"Nova\\\" in " +
+           "white brush calligraphy, centered.\" For qwen-edit: the change, e.g. \"Make the background a starry sky; keep the lettering exactly as it is.\" " +
+           "Concrete nouns and colours beat adjectives like 'beautiful'.")]
     public string Prompt = "";
 
     [Param("Which model to draw with, by name from the list in this tool's description. Pick the one whose note fits the request. Leave out for the first (default).", Optional = true)]
@@ -47,7 +49,7 @@ public class GenerateImage : Tool
 
     /// <summary>The installed models and what each is good at, so Ari can choose.</summary>
     public override string? DescriptionExtra => ComfyUIPlugin.Current is { State: PluginState.Running, Models.Count: > 0 } p
-        ? "Models (pass the name in model): " + string.Join("; ", p.Models.Select((m, i) => $"{m.Name}{(i == 0 ? " (default)" : "")}" + (m.About.Length > 0 ? $": {m.About}" : ""))) + "."
+        ? "Models (pass the name in model): " + string.Join("; ", p.Models.Where(m => !m.Video).Select((m, i) => $"{m.Name} [{m.Family}]{(i == 0 ? " (default)" : "")}" + (m.About.Length > 0 ? $": {m.About}" : ""))) + "."
         : null;
 
     public override async Task<string> Run()
@@ -74,7 +76,7 @@ public class GenerateImage : Tool
         int height = Height > 0 ? ComfyUIPlugin.Snap(Height) : defaultHeight;
         if (plugin.FindModel(Model) is not { } model)
             return $"Error: there is no model called \"{Model}\". Models: {string.Join(", ", plugin.Models.Select(m => m.Name))}.";
-        int steps  = Steps  > 0 ? Math.Clamp(Steps, 1, 150) : model.Steps ?? plugin.Steps;
+        int steps  = Steps  > 0 ? Math.Clamp(Steps, 1, 150) : 0;   // 0: the model's own steps, or its family's default
         // The Always avoid list goes on every picture; only the owner, in the app, can have it lifted, and only if the setting allows.
         bool lift = LiftAvoid && plugin.MayLift && IsAdmin;
         string negative = NegativePrompt.Trim();

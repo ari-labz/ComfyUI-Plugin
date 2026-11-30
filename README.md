@@ -11,6 +11,7 @@ The plugin only switches on when there is an image model to draw with. Without o
 
 - `generate_image`: text-to-image, or img2img from a picture in the conversation. The picture goes to Ari first, so she checks it against what she asked for before anyone sees it.
 - `present_image` (built into ARI) then shows it in the app, or sends it as an attachment on Discord.
+- `generate_video`: a short clip (1-5 s, no sound) with a Wan model, from text or a starting picture. Ari checks a still from the middle, then sends the MP4 with `deliver_file`.
 
 ## Models
 
@@ -23,7 +24,7 @@ Ari can choose the model for each picture. List them in `models.json` in the plu
 ]
 ```
 
-Without the file, every installed checkpoint is offered, with the Image model setting as the default. Families: `sdxl` and `pony` now; others in later versions.
+Without the file, every installed checkpoint is offered, with the Image model setting as the default. Families: `sdxl` and `pony` (one checkpoint file), and `flux`, `qwen`, `qwen-edit` and `wan` (video), which also name their text encoder (`clip`, plus `clip2` for FLUX) and `vae`. Those load `.gguf` files through the [ComfyUI-GGUF](https://github.com/city96/ComfyUI-GGUF) add-on, installed in ComfyUI's `custom_nodes`.
 
 ## Settings
 

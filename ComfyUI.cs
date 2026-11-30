@@ -79,7 +79,12 @@ public class ComfyUIPlugin : ScriptPlugin
                 string Str(string k) => n[k]?.GetValue<string>()?.Trim() ?? "";
                 double? Num(string k) => n[k] is JsonValue v && v.TryGetValue(out double d) ? d : null;
                 ImageModel m = new(Str("name"), Str("file"), Str("family").ToLowerInvariant() is { Length: > 0 } f ? f : "sdxl", Str("about"),
-                                   (int?)Num("steps"), Num("cfg"), Str("sampler") is { Length: > 0 } sm ? sm : null);
+                                   (int?)Num("steps"), Num("cfg"), Str("sampler") is { Length: > 0 } sm ? sm : null,
+                                   Str("clip") is { Length: > 0 } c1 ? c1 : null, Str("clip2") is { Length: > 0 } c2 ? c2 : null, Str("vae") is { Length: > 0 } v ? v : null);
+                if (m.Family is not ("sdxl" or "pony" or "flux" or "qwen" or "qwen-edit" or "wan"))
+                    throw new Exception($"{m.Name} in {ModelsFile} has family \"{m.Family}\"; use sdxl, pony, flux, qwen, qwen-edit or wan.");
+                if (!m.Checkpoint && (m.Clip is null || m.Vae is null || (m.Family == "flux" && m.Clip2 is null)))
+                    throw new Exception($"{m.Name} in {ModelsFile} needs \"clip\"{(m.Family == "flux" ? ", \"clip2\"" : "")} and \"vae\" files.");
                 if (m.Name.Length == 0 || m.File.Length == 0) throw new Exception($"Every model in {ModelsFile} needs a name and a file.");
                 list.Add(m);
             }
@@ -129,7 +134,7 @@ public class ComfyUIPlugin : ScriptPlugin
         Checkpoint = wanted.Length > 0 ? models.First(m => m.Equals(wanted, StringComparison.OrdinalIgnoreCase)) : models[0];
         Models = LoadModels(models);
         // A models.json entry whose files aren't installed is left out (its family's other files are checked when it draws).
-        Models = Models.Where(m => m.Family is not ("sdxl" or "pony") || models.Contains(m.File, StringComparer.OrdinalIgnoreCase)).ToList();
+        Models = Models.Where(m => !m.Checkpoint || models.Contains(m.File, StringComparer.OrdinalIgnoreCase)).ToList();
         if (Models.Count == 0) throw new Exception($"None of the models in {ModelsFile} is installed. Installed: {string.Join(", ", models)}.");
 
         if (!Remote && IdleMinutes == 0) await ComfyRunner.EnsureRunning(Folder);
@@ -290,7 +295,8 @@ internal static class ComfyRunner
             // Output goes to comfyui.log in ComfyUI's folder, not a pipe: if ARI stops without switching the plugin off, the ComfyUI left
             // running keeps working (writing to a pipe nobody reads would make it fail with a broken pipe) and the next start reuses it.
             string logFile = Path.Combine(folder, "comfyui.log");
-            string[] args = [VenvPython(folder), main, "--port", Port.ToString(), "--listen", "127.0.0.1", "--preview-method", "none"];
+            // --disable-smart-memory: each part (text encoder, model, VAE) is freed once used, so big models fit beside ARI's language models.
+            string[] args = [VenvPython(folder), main, "--port", Port.ToString(), "--listen", "127.0.0.1", "--preview-method", "none", "--disable-smart-memory"];
             ProcessStartInfo psi = Detached(args, logFile, folder);
             Process started = Process.Start(psi)!;
             process = started;
@@ -362,8 +368,8 @@ internal static class ComfyRunner
     /// used as the starting point, and <paramref name="denoise"/> says how far to move from it.</summary>
     internal static async Task<byte[]> Draw(ComfyUIPlugin plugin, ImageModel model, string prompt, string negative, int steps, int width, int height, string? reference, double denoise, CancellationToken ct)
     {
-        if (model.Family is not ("sdxl" or "pony"))
-            throw new Exception($"{model.Name} is a {model.Family} model, which this version of the plugin can't draw with yet.");
+        if (model.Video) throw new Exception($"{model.Name} makes video: use generate_video.");
+        if (model.Family == "qwen-edit" && reference is null) throw new Exception($"{model.Name} edits a picture: give it one in reference_images.");
         if (!plugin.Remote) await EnsureRunning(plugin.Folder);
         string url = plugin.BaseUrl;
         using HttpClient http = new() { Timeout = TimeSpan.FromSeconds(60) };
@@ -379,32 +385,144 @@ internal static class ComfyRunner
             uploaded = JsonNode.Parse(await up.Content.ReadAsStringAsync(ct))?["name"]?.GetValue<string>();
         }
 
-        long seed = Random.Shared.NextInt64(0, long.MaxValue);
-        JsonObject graph = new()
+        JsonObject graph = BuildImageGraph(plugin, model, prompt, negative, steps, width, height, uploaded, denoise);
+        return (await RunGraph(plugin, graph, http, url, ct)).First(f => f.Name.EndsWith(".png", StringComparison.OrdinalIgnoreCase)).Bytes;
+    }
+
+    /// <summary>Makes one short clip with Wan 2.2 (text-to-video, or from a starting picture) and returns the MP4 and a still from its middle,
+    /// which Ari looks at since she can't watch video. 480p-class sizes keep it within reach while ARI's language models stay loaded.</summary>
+    internal static async Task<(byte[] Mp4, byte[] Still)> Film(ComfyUIPlugin plugin, ImageModel model, string prompt, string negative, int frames, int width, int height, string? reference, CancellationToken ct)
+    {
+        if (!plugin.Remote) await EnsureRunning(plugin.Folder);
+        string url = plugin.BaseUrl;
+        using HttpClient http = new() { Timeout = TimeSpan.FromSeconds(60) };
+        string? uploaded = reference is null ? null : await Upload(http, url, reference, ct);
+        JsonObject g = new()
         {
-            ["1"] = Node("CheckpointLoaderSimple", new() { ["ckpt_name"] = model.File }),
-            ["2"] = Node("CLIPTextEncode", new() { ["text"] = prompt,   ["clip"] = Link("1", 1) }),
-            ["3"] = Node("CLIPTextEncode", new() { ["text"] = negative, ["clip"] = Link("1", 1) }),
-            ["6"] = Node("VAEDecode", new() { ["samples"] = Link("5", 0), ["vae"] = Link("1", 2) }),
-            ["7"] = Node("SaveImage", new() { ["images"] = Link("6", 0), ["filename_prefix"] = "ari" }),
+            ["1"] = model.File.EndsWith(".gguf", StringComparison.OrdinalIgnoreCase)
+                ? Node("UnetLoaderGGUF", new() { ["unet_name"] = model.File })
+                : Node("UNETLoader", new() { ["unet_name"] = model.File, ["weight_dtype"] = "default" }),
+            ["c"] = Node("CLIPLoader", new() { ["clip_name"] = model.Clip, ["type"] = "wan" }),
+            ["v"] = Node("VAELoader", new() { ["vae_name"] = model.Vae }),
+            ["m"] = Node("ModelSamplingSD3", new() { ["model"] = Link("1", 0), ["shift"] = 8.0 }),
+            ["2"] = Node("CLIPTextEncode", new() { ["text"] = prompt, ["clip"] = Link("c", 0) }),
+            ["3"] = Node("CLIPTextEncode", new() { ["text"] = negative, ["clip"] = Link("c", 0) }),
+            ["4"] = Node("Wan22ImageToVideoLatent", new() { ["vae"] = Link("v", 0), ["width"] = width, ["height"] = height, ["length"] = frames, ["batch_size"] = 1 }),
+            ["5"] = Node("KSampler", new()
+            {
+                ["model"] = Link("m", 0), ["positive"] = Link("2", 0), ["negative"] = Link("3", 0), ["latent_image"] = Link("4", 0),
+                ["seed"] = Random.Shared.NextInt64(0, long.MaxValue), ["steps"] = model.Steps ?? 20, ["cfg"] = model.Cfg ?? 5.0,
+                ["sampler_name"] = "uni_pc", ["scheduler"] = "simple", ["denoise"] = 1.0,
+            }),
+            ["6"] = Node("VAEDecode", new() { ["samples"] = Link("5", 0), ["vae"] = Link("v", 0) }),
+            ["7"] = Node("CreateVideo", new() { ["images"] = Link("6", 0), ["fps"] = 24.0 }),
+            ["8"] = Node("SaveVideo", new() { ["video"] = Link("7", 0), ["filename_prefix"] = "ari-video", ["format"] = "mp4", ["codec"] = "h264" }),
+            ["9"] = Node("ImageFromBatch", new() { ["image"] = Link("6", 0), ["batch_index"] = frames / 2, ["length"] = 1 }),
+            ["10"] = Node("SaveImage", new() { ["images"] = Link("9", 0), ["filename_prefix"] = "ari-video-still" }),
         };
-        if (uploaded is null)
-            graph["4"] = Node("EmptyLatentImage", new() { ["width"] = width, ["height"] = height, ["batch_size"] = 1 });
+        if (uploaded is not null)
+        {
+            g["11"] = Node("LoadImage", new() { ["image"] = uploaded });
+            g["12"] = Node("ImageScale", new() { ["image"] = Link("11", 0), ["upscale_method"] = "lanczos", ["width"] = width, ["height"] = height, ["crop"] = "center" });
+            g["4"]!["inputs"]!["start_image"] = Link("12", 0);
+        }
+        List<(string Name, byte[] Bytes)> files = await RunGraph(plugin, g, http, url, ct);
+        byte[] mp4 = files.FirstOrDefault(f => f.Name.EndsWith(".mp4", StringComparison.OrdinalIgnoreCase)).Bytes ?? throw new Exception("ComfyUI didn't save the video.");
+        byte[] still = files.FirstOrDefault(f => f.Name.EndsWith(".png", StringComparison.OrdinalIgnoreCase)).Bytes ?? [];
+        return (mp4, still);
+    }
+
+    private static async Task<string?> Upload(HttpClient http, string url, string path, CancellationToken ct)
+    {
+        using MultipartFormDataContent form = new();
+        form.Add(new ByteArrayContent(await File.ReadAllBytesAsync(path, ct)), "image", Path.GetFileName(path));
+        form.Add(new StringContent("true"), "overwrite");
+        HttpResponseMessage up = await http.PostAsync(url + "/upload/image", form, ct);
+        if (!up.IsSuccessStatusCode) throw new Exception($"ComfyUI wouldn't take the starting picture ({(int)up.StatusCode}).");
+        return JsonNode.Parse(await up.Content.ReadAsStringAsync(ct))?["name"]?.GetValue<string>();
+    }
+
+    /// <summary>The ComfyUI workflow for one picture. SDXL/Pony load one checkpoint; FLUX, Qwen-Image and Qwen-Image-Edit load the model
+    /// (a .gguf through ComfyUI-GGUF, or .safetensors), its text encoder and its VAE separately, with each family's own sampling.</summary>
+    internal static JsonObject BuildImageGraph(ComfyUIPlugin plugin, ImageModel model, string prompt, string negative, int steps, int width, int height, string? uploaded, double denoise)
+    {
+        string fam = model.Family;
+        long seed = Random.Shared.NextInt64(0, long.MaxValue);
+        JsonObject g = new();
+        JsonArray clip, vae, mdl;
+        if (model.Checkpoint)
+        {
+            g["1"] = Node("CheckpointLoaderSimple", new() { ["ckpt_name"] = model.File });
+            mdl = Link("1", 0); clip = Link("1", 1); vae = Link("1", 2);
+        }
         else
         {
-            graph["8"]  = Node("LoadImage", new() { ["image"] = uploaded });
-            graph["9"]  = Node("ImageScale", new() { ["image"] = Link("8", 0), ["upscale_method"] = "lanczos", ["width"] = width, ["height"] = height, ["crop"] = "center" });
-            graph["4"]  = Node("VAEEncode", new() { ["pixels"] = Link("9", 0), ["vae"] = Link("1", 2) });
+            g["1"] = model.File.EndsWith(".gguf", StringComparison.OrdinalIgnoreCase)
+                ? Node("UnetLoaderGGUF", new() { ["unet_name"] = model.File })
+                : Node("UNETLoader", new() { ["unet_name"] = model.File, ["weight_dtype"] = "default" });
+            g["c"] = fam == "flux"
+                ? Node("DualCLIPLoader", new() { ["clip_name1"] = model.Clip, ["clip_name2"] = model.Clip2, ["type"] = "flux" })
+                : Node("CLIPLoader", new() { ["clip_name"] = model.Clip, ["type"] = "qwen_image" });
+            g["v"] = Node("VAELoader", new() { ["vae_name"] = model.Vae });
+            clip = Link("c", 0); vae = Link("v", 0); mdl = Link("1", 0);
+            if (fam is "qwen" or "qwen-edit")
+            {
+                g["m"] = Node("ModelSamplingAuraFlow", new() { ["model"] = Link("1", 0), ["shift"] = fam == "qwen" ? 3.1 : 3.0 });
+                mdl = Link("m", 0);
+            }
         }
-        graph["5"] = Node("KSampler", new()
-        {
-            ["model"] = Link("1", 0), ["positive"] = Link("2", 0), ["negative"] = Link("3", 0), ["latent_image"] = Link("4", 0),
-            ["seed"] = seed, ["steps"] = steps, ["cfg"] = model.Cfg ?? plugin.Cfg,
-            ["sampler_name"] = model.Sampler?.Split(' ')[0] ?? plugin.Sampler,
-            ["scheduler"] = model.Sampler?.Split(' ') is { Length: > 1 } sp ? sp[1] : plugin.Scheduler,
-            ["denoise"] = uploaded is null ? 1.0 : denoise,
-        });
 
+        // Starting picture: Qwen-Image-Edit takes it about 1 megapixel at its own shape and reads it as an instruction; the others scale it to the size.
+        if (uploaded is not null)
+        {
+            g["8"] = Node("LoadImage", new() { ["image"] = uploaded });
+            g["9"] = fam == "qwen-edit"
+                ? Node("ImageScaleToTotalPixels", new() { ["image"] = Link("8", 0), ["upscale_method"] = "lanczos", ["megapixels"] = 1.0, ["resolution_steps"] = 16 })
+                : Node("ImageScale", new() { ["image"] = Link("8", 0), ["upscale_method"] = "lanczos", ["width"] = width, ["height"] = height, ["crop"] = "center" });
+            g["4"] = Node("VAEEncode", new() { ["pixels"] = Link("9", 0), ["vae"] = vae });
+        }
+        else
+            g["4"] = model.Checkpoint
+                ? Node("EmptyLatentImage", new() { ["width"] = width, ["height"] = height, ["batch_size"] = 1 })
+                : Node("EmptySD3LatentImage", new() { ["width"] = width, ["height"] = height, ["batch_size"] = 1 });
+
+        if (fam == "qwen-edit")
+        {
+            g["2"] = Node("TextEncodeQwenImageEditPlus", new() { ["clip"] = clip, ["prompt"] = prompt, ["vae"] = vae, ["image1"] = Link("9", 0) });
+            g["3"] = Node("TextEncodeQwenImageEditPlus", new() { ["clip"] = clip, ["prompt"] = negative, ["vae"] = vae, ["image1"] = Link("9", 0) });
+        }
+        else
+        {
+            g["2"] = Node("CLIPTextEncode", new() { ["text"] = prompt, ["clip"] = clip });
+            // FLUX schnell has no negative prompt: it runs at CFG 1 on a blanked copy of the prompt.
+            g["3"] = fam == "flux"
+                ? Node("ConditioningZeroOut", new() { ["conditioning"] = Link("2", 0) })
+                : Node("CLIPTextEncode", new() { ["text"] = negative, ["clip"] = clip });
+        }
+
+        (int dSteps, double dCfg, string dSampler) = fam switch
+        {
+            "flux" => (4, 1.0, "euler simple"),
+            "qwen" or "qwen-edit" => (20, 2.5, "euler simple"),
+            _ => (plugin.Steps, plugin.Cfg, plugin.Sampler + " " + plugin.Scheduler),
+        };
+        string[] sampler = (model.Sampler ?? dSampler).Split(' ', StringSplitOptions.RemoveEmptyEntries);
+        g["5"] = Node("KSampler", new()
+        {
+            ["model"] = mdl, ["positive"] = Link("2", 0), ["negative"] = Link("3", 0), ["latent_image"] = Link("4", 0),
+            ["seed"] = seed, ["steps"] = steps > 0 ? steps : model.Steps ?? dSteps, ["cfg"] = model.Cfg ?? dCfg,
+            ["sampler_name"] = sampler[0], ["scheduler"] = sampler.Length > 1 ? sampler[1] : "normal",
+            ["denoise"] = uploaded is null || fam == "qwen-edit" ? 1.0 : denoise,
+        });
+        g["6"] = Node("VAEDecode", new() { ["samples"] = Link("5", 0), ["vae"] = vae });
+        g["7"] = Node("SaveImage", new() { ["images"] = Link("6", 0), ["filename_prefix"] = "ari" });
+        return g;
+    }
+
+    /// <summary>Sends a workflow and waits for its first saved file (picture or video), returning the bytes.</summary>
+    /// <summary>Sends a workflow, waits for it to finish, and returns every file it saved (name, bytes): a picture, or a video and its still.</summary>
+    internal static async Task<List<(string Name, byte[] Bytes)>> RunGraph(ComfyUIPlugin plugin, JsonObject graph, HttpClient http, string url, CancellationToken ct)
+    {
         HttpResponseMessage sent = await http.PostAsync(url + "/prompt",
             new StringContent(new JsonObject { ["prompt"] = graph }.ToJsonString(), System.Text.Encoding.UTF8, "application/json"), ct);
         string sentBody = await sent.Content.ReadAsStringAsync(ct);
@@ -429,13 +547,19 @@ internal static class ComfyRunner
                         .FirstOrDefault(m => m?[0]?.GetValue<string>() == "execution_error")?[1]?["exception_message"]?.GetValue<string>() ?? "unknown error";
                     throw new Exception($"ComfyUI couldn't draw it: {why.Trim()}");
                 }
+                if (entry["status"]?["completed"]?.GetValue<bool>() != true) continue;
+                List<(string, byte[])> files = [];
                 foreach (JsonNode? output in entry["outputs"]?.AsObject().Select(kv => kv.Value) ?? [])
-                    if (output?["images"]?.AsArray().FirstOrDefault() is { } image)
-                    {
-                        string view = $"{url}/view?filename={Uri.EscapeDataString(image["filename"]!.GetValue<string>())}" +
-                                      $"&subfolder={Uri.EscapeDataString(image["subfolder"]?.GetValue<string>() ?? "")}&type={image["type"]?.GetValue<string>() ?? "output"}";
-                        return await http.GetByteArrayAsync(view, ct);
-                    }
+                    foreach (string kind in new[] { "images", "videos", "gifs" })
+                        foreach (JsonNode? f in output?[kind]?.AsArray() ?? [])
+                        {
+                            string name = f?["filename"]?.GetValue<string>() ?? "";
+                            if (name.Length == 0 || f?["type"]?.GetValue<string>() == "temp") continue;
+                            string view = $"{url}/view?filename={Uri.EscapeDataString(name)}&subfolder={Uri.EscapeDataString(f?["subfolder"]?.GetValue<string>() ?? "")}&type=output";
+                            files.Add((name, await http.GetByteArrayAsync(view, ct)));
+                        }
+                if (files.Count == 0) throw new Exception("ComfyUI finished without saving anything.");
+                return files;
             }
         }
         catch (OperationCanceledException)
@@ -470,4 +594,9 @@ internal static class ComfyRunner
 }
 
 /// <summary>One model Ari can draw with. Family decides the workflow: sdxl and pony use a checkpoint; others come in later versions.</summary>
-internal sealed record ImageModel(string Name, string File, string Family, string About, int? Steps, double? Cfg, string? Sampler);
+internal sealed record ImageModel(string Name, string File, string Family, string About, int? Steps, double? Cfg, string? Sampler,
+                                  string? Clip = null, string? Clip2 = null, string? Vae = null)
+{
+    internal bool Checkpoint => Family is "sdxl" or "pony";   // everything in one file; other families name their text encoder and VAE
+    internal bool Video => Family == "wan";
+}
