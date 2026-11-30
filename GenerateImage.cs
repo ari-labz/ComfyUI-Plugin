@@ -8,7 +8,7 @@
       "One call, one look: you see the result first, the user doesn't. Check it against each tag; if one detail is wrong, change only the tags for that " +
       "detail and call again (no reply text in between). Make pictures one at a time so each try learns from the last. When it matches, call present_image " +
       "with the saved filename. Never present a picture you haven't looked at, and don't narrate rejected attempts.",
-      Access = ToolAccess.Write, TimeoutSeconds = 1800)]
+      Access = ToolAccess.Write, TimeoutSeconds = 7200)]
 public class GenerateImage : Tool
 {
     [Param("What to draw. For sdxl/pony: tags, most important first: subject and count (1girl, red fox), features, pose, setting, lighting, framing, style; " +
@@ -91,7 +91,7 @@ public class GenerateImage : Tool
         return ReturnImage(png, "image/png",
             $"[saved: {filename}] Not shown to the user yet. Check it against every concrete detail of \"{Prompt.Trim()}\", not just the overall " +
             "feel. If something specific is wrong, call generate_image again with that one thing fixed and no reply text. Once it matches, " +
-            $"call present_image with filename=\"{filename}\".");
+            $"call present_image with filename=\"{filename}\" before you say anything about it: the user can't see it until you do.");
     }
 
     public override string OnError(Exception error) => $"Error: image generation failed: {error.Message}";
