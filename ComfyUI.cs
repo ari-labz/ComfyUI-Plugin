@@ -449,11 +449,12 @@ internal static class ComfyRunner
         string fam = model.Family;
         long seed = Random.Shared.NextInt64(0, long.MaxValue);
         JsonObject g = new();
-        JsonArray clip, vae, mdl;
+        // Links are copied at each use: a JsonNode can only sit under one parent.
+        Func<JsonArray> clip, vae, mdl;
         if (model.Checkpoint)
         {
             g["1"] = Node("CheckpointLoaderSimple", new() { ["ckpt_name"] = model.File });
-            mdl = Link("1", 0); clip = Link("1", 1); vae = Link("1", 2);
+            mdl = () => Link("1", 0); clip = () => Link("1", 1); vae = () => Link("1", 2);
         }
         else
         {
@@ -464,11 +465,11 @@ internal static class ComfyRunner
                 ? Node("DualCLIPLoader", new() { ["clip_name1"] = model.Clip, ["clip_name2"] = model.Clip2, ["type"] = "flux" })
                 : Node("CLIPLoader", new() { ["clip_name"] = model.Clip, ["type"] = "qwen_image" });
             g["v"] = Node("VAELoader", new() { ["vae_name"] = model.Vae });
-            clip = Link("c", 0); vae = Link("v", 0); mdl = Link("1", 0);
+            clip = () => Link("c", 0); vae = () => Link("v", 0); mdl = () => Link("1", 0);
             if (fam is "qwen" or "qwen-edit")
             {
                 g["m"] = Node("ModelSamplingAuraFlow", new() { ["model"] = Link("1", 0), ["shift"] = fam == "qwen" ? 3.1 : 3.0 });
-                mdl = Link("m", 0);
+                mdl = () => Link("m", 0);
             }
         }
 
@@ -479,7 +480,7 @@ internal static class ComfyRunner
             g["9"] = fam == "qwen-edit"
                 ? Node("ImageScaleToTotalPixels", new() { ["image"] = Link("8", 0), ["upscale_method"] = "lanczos", ["megapixels"] = 1.0, ["resolution_steps"] = 16 })
                 : Node("ImageScale", new() { ["image"] = Link("8", 0), ["upscale_method"] = "lanczos", ["width"] = width, ["height"] = height, ["crop"] = "center" });
-            g["4"] = Node("VAEEncode", new() { ["pixels"] = Link("9", 0), ["vae"] = vae });
+            g["4"] = Node("VAEEncode", new() { ["pixels"] = Link("9", 0), ["vae"] = vae() });
         }
         else
             g["4"] = model.Checkpoint
@@ -488,16 +489,16 @@ internal static class ComfyRunner
 
         if (fam == "qwen-edit")
         {
-            g["2"] = Node("TextEncodeQwenImageEditPlus", new() { ["clip"] = clip, ["prompt"] = prompt, ["vae"] = vae, ["image1"] = Link("9", 0) });
-            g["3"] = Node("TextEncodeQwenImageEditPlus", new() { ["clip"] = clip, ["prompt"] = negative, ["vae"] = vae, ["image1"] = Link("9", 0) });
+            g["2"] = Node("TextEncodeQwenImageEditPlus", new() { ["clip"] = clip(), ["prompt"] = prompt, ["vae"] = vae(), ["image1"] = Link("9", 0) });
+            g["3"] = Node("TextEncodeQwenImageEditPlus", new() { ["clip"] = clip(), ["prompt"] = negative, ["vae"] = vae(), ["image1"] = Link("9", 0) });
         }
         else
         {
-            g["2"] = Node("CLIPTextEncode", new() { ["text"] = prompt, ["clip"] = clip });
+            g["2"] = Node("CLIPTextEncode", new() { ["text"] = prompt, ["clip"] = clip() });
             // FLUX schnell has no negative prompt: it runs at CFG 1 on a blanked copy of the prompt.
             g["3"] = fam == "flux"
                 ? Node("ConditioningZeroOut", new() { ["conditioning"] = Link("2", 0) })
-                : Node("CLIPTextEncode", new() { ["text"] = negative, ["clip"] = clip });
+                : Node("CLIPTextEncode", new() { ["text"] = negative, ["clip"] = clip() });
         }
 
         (int dSteps, double dCfg, string dSampler) = fam switch
@@ -509,12 +510,12 @@ internal static class ComfyRunner
         string[] sampler = (model.Sampler ?? dSampler).Split(' ', StringSplitOptions.RemoveEmptyEntries);
         g["5"] = Node("KSampler", new()
         {
-            ["model"] = mdl, ["positive"] = Link("2", 0), ["negative"] = Link("3", 0), ["latent_image"] = Link("4", 0),
+            ["model"] = mdl(), ["positive"] = Link("2", 0), ["negative"] = Link("3", 0), ["latent_image"] = Link("4", 0),
             ["seed"] = seed, ["steps"] = steps > 0 ? steps : model.Steps ?? dSteps, ["cfg"] = model.Cfg ?? dCfg,
             ["sampler_name"] = sampler[0], ["scheduler"] = sampler.Length > 1 ? sampler[1] : "normal",
             ["denoise"] = uploaded is null || fam == "qwen-edit" ? 1.0 : denoise,
         });
-        g["6"] = Node("VAEDecode", new() { ["samples"] = Link("5", 0), ["vae"] = vae });
+        g["6"] = Node("VAEDecode", new() { ["samples"] = Link("5", 0), ["vae"] = vae() });
         g["7"] = Node("SaveImage", new() { ["images"] = Link("6", 0), ["filename_prefix"] = "ari" });
         return g;
     }
