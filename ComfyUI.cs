@@ -566,7 +566,17 @@ internal static class ComfyRunner
         catch (OperationCanceledException)
         {
             // The reply was stopped: don't leave ComfyUI drawing a picture nobody will see.
-            try { using HttpClient quick = new() { Timeout = TimeSpan.FromSeconds(5) }; await quick.PostAsync(url + "/interrupt", null); } catch { }
+            // Only this job: drop it from the queue if it's still waiting, interrupt only if it's the one drawing.
+            try
+            {
+                using HttpClient quick = new() { Timeout = TimeSpan.FromSeconds(5) };
+                await quick.PostAsync(url + "/queue", new StringContent(new JsonObject { ["delete"] = new JsonArray(id) }.ToJsonString(),
+                    System.Text.Encoding.UTF8, "application/json"));
+                JsonNode? running = JsonNode.Parse(await quick.GetStringAsync(url + "/queue"))?["queue_running"];
+                if (running?.AsArray().Any(r => r?[1]?.GetValue<string>() == id) == true)
+                    await quick.PostAsync(url + "/interrupt", null);
+            }
+            catch { }
             throw;
         }
         finally
