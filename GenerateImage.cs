@@ -5,12 +5,14 @@
       "How to write the prompt depends on the model's kind: sdxl and pony models want short comma-separated tags (15-40 words), never sentences, and can't spell; " +
       "flux and qwen models want one to three plain sentences (subject, style, setting), with any exact words in double quotes, and qwen spells them correctly; " +
       "qwen-edit changes a picture you pass in reference_images, so describe only the change and what must stay the same. " +
-      "One call, one look: you see the result first, the user doesn't. Check it against each tag; if one detail is wrong, change only the tags for that " +
-      "detail and call again (no reply text in between). Make pictures one at a time so each try learns from the last. When it matches, call present_image " +
+      "One call, one look: you see the result first, the user doesn't. Check the subject, colours, clothes, pose and place; if one is clearly wrong, change only the tags for that " +
+      "detail and call again with the same seed (no reply text in between). Make pictures one at a time so each try learns from the last. Small differences are fine. When it is right, call present_image " +
       "with the saved filename. Never present a picture you haven't looked at, and don't narrate rejected attempts.",
       Access = ToolAccess.Write, TimeoutSeconds = 7200)]
 public class GenerateImage : Tool
 {
+    private const int NEW_SEEDS_BELOW = 1_000_000_000;   // short enough for Ari to copy without a slip
+
     [Param("What to draw. For sdxl/pony: tags, most important first: subject and count (1girl, red fox), features, pose, setting, lighting, framing, style; " +
            "start with \"masterpiece, best quality\" for anime or \"photo, realistic, detailed\" for photos, e.g. \"masterpiece, best quality, 1girl, silver hair, " +
            "black hoodie, sitting on rooftop, night city, neon lights\". For flux/qwen: plain sentences, e.g. \"A minimalist logo on black: the word \\\"Nova\\\" in " +
@@ -44,6 +46,10 @@ public class GenerateImage : Tool
 
     [Param("Steps, 20-35. Leave out for the default; more rarely fixes a wrong picture, a better prompt does.", Optional = true)]
     public int Steps;
+
+    [Param("Leave out for a new picture. To fix one detail, pass the seed its result gave, with the same model, size and prompt apart from that detail: the " +
+           "rest of the picture then stays close to what it was. If the whole picture is wrong, leave it out.", Optional = true)]
+    public long Seed = -1;
 
     public override string? OnValidate() => string.IsNullOrWhiteSpace(Prompt) ? "Error: 'prompt' is required." : null;
 
@@ -83,14 +89,16 @@ public class GenerateImage : Tool
         if (!lift && plugin.Avoid.Length > 0) negative = negative.Length > 0 ? $"{plugin.Avoid}, {negative}" : plugin.Avoid;
         double denoise = Denoise >= 0 ? Math.Clamp(Denoise, 0.05, 1.0) : 0.75;
 
-        byte[] png = await ComfyRunner.Draw(plugin, model, Prompt.Trim(), negative, steps, width, height, reference, denoise, Cancelled);
+        long seed = Seed >= 0 ? Seed : Random.Shared.Next(1, NEW_SEEDS_BELOW);
+
+        byte[] png = await ComfyRunner.Draw(plugin, model, Prompt.Trim(), negative, steps, width, height, reference, denoise, seed, Cancelled);
 
         string filename = $"ari-{DateTime.UtcNow:yyyyMMdd-HHmmss-fff}.png";
         await File.WriteAllBytesAsync(Path.Combine(ScratchpadFolder, filename), png, Cancelled);
 
         return ReturnImage(png, "image/png",
-            $"[saved: {filename}] Not shown to the user yet. Check it against every concrete detail of \"{Prompt.Trim()}\", not just the overall " +
-            "feel. If something specific is wrong, call generate_image again with that one thing fixed and no reply text. Once it matches, " +
+            $"[saved: {filename}, seed {seed}] Not shown to the user yet. You asked for \"{Prompt.Trim()}\". Is it the right subject, with the right colours, clothes, " +
+            $"pose and place? Small differences, like the shape of a logo or an object in the background, are fine: show it. If one of those is clearly wrong, call generate_image again with seed={seed} and that one thing fixed, and no reply text. When it is right, " +
             $"call present_image with filename=\"{filename}\" before you say anything about it: the user can't see it until you do.");
     }
 

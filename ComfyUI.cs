@@ -235,6 +235,8 @@ internal static class ComfyRunner
     private static readonly SemaphoreSlim gate = new(1, 1);
     private static Process? process;
     private static Timer? idleTimer;
+    private static readonly object idleLock = new();
+    private static int drawing;   // pictures and clips being made or waiting their turn
 
     internal static bool IsRunning => process is { HasExited: false };
 
@@ -358,18 +360,48 @@ internal static class ComfyRunner
         process = null;
     }
 
-    internal static void KeepAlive(int idleMinutes)
+    /// <summary>Marks ComfyUI as in use until disposed. The idle countdown only runs while nothing is being drawn, so a slow picture is
+    /// never cut off by the countdown left over from the one before it.</summary>
+    private sealed class InUse : IDisposable
     {
-        idleTimer?.Dispose();
-        idleTimer = idleMinutes > 0 ? new Timer(_ => Stop(), null, TimeSpan.FromMinutes(idleMinutes), Timeout.InfiniteTimeSpan) : null;
+        private readonly int idleMinutes;
+
+        internal InUse(int idleMinutes)
+        {
+            this.idleMinutes = idleMinutes;
+            lock (idleLock)
+            {
+                drawing++;
+                idleTimer?.Dispose();
+                idleTimer = null;
+            }
+        }
+
+        public void Dispose()
+        {
+            lock (idleLock)
+            {
+                if (--drawing > 0 || idleMinutes <= 0) return;
+                idleTimer?.Dispose();
+                idleTimer = new Timer(_ => StopIfIdle(), null, TimeSpan.FromMinutes(idleMinutes), Timeout.InfiniteTimeSpan);
+            }
+        }
+    }
+
+    private static void StopIfIdle()
+    {
+        // A picture may have started just as the countdown ran out.
+        lock (idleLock)
+            if (drawing == 0) Stop();
     }
 
     /// <summary>Draws one picture and returns its PNG bytes. With a reference image it is img2img: the reference is scaled to the size and
     /// used as the starting point, and <paramref name="denoise"/> says how far to move from it.</summary>
-    internal static async Task<byte[]> Draw(ComfyUIPlugin plugin, ImageModel model, string prompt, string negative, int steps, int width, int height, string? reference, double denoise, CancellationToken ct)
+    internal static async Task<byte[]> Draw(ComfyUIPlugin plugin, ImageModel model, string prompt, string negative, int steps, int width, int height, string? reference, double denoise, long seed, CancellationToken ct)
     {
         if (model.Video) throw new Exception($"{model.Name} makes video: use generate_video.");
         if (model.Family == "qwen-edit" && reference is null) throw new Exception($"{model.Name} edits a picture: give it one in reference_images.");
+        using IDisposable? inUse = plugin.Remote ? null : new InUse(plugin.IdleMinutes);
         if (!plugin.Remote) await EnsureRunning(plugin.Folder);
         string url = plugin.BaseUrl;
         using HttpClient http = new() { Timeout = TimeSpan.FromSeconds(60) };
@@ -385,7 +417,7 @@ internal static class ComfyRunner
             uploaded = JsonNode.Parse(await up.Content.ReadAsStringAsync(ct))?["name"]?.GetValue<string>();
         }
 
-        JsonObject graph = BuildImageGraph(plugin, model, prompt, negative, steps, width, height, uploaded, denoise);
+        JsonObject graph = BuildImageGraph(plugin, model, prompt, negative, steps, width, height, uploaded, denoise, seed);
         return (await RunGraph(plugin, graph, http, url, ct)).First(f => f.Name.EndsWith(".png", StringComparison.OrdinalIgnoreCase)).Bytes;
     }
 
@@ -393,6 +425,7 @@ internal static class ComfyRunner
     /// which Ari looks at since she can't watch video. 480p-class sizes keep it within reach while ARI's language models stay loaded.</summary>
     internal static async Task<(byte[] Mp4, byte[] Still)> Film(ComfyUIPlugin plugin, ImageModel model, string prompt, string negative, int frames, int width, int height, string? reference, CancellationToken ct)
     {
+        using IDisposable? inUse = plugin.Remote ? null : new InUse(plugin.IdleMinutes);
         if (!plugin.Remote) await EnsureRunning(plugin.Folder);
         string url = plugin.BaseUrl;
         using HttpClient http = new() { Timeout = TimeSpan.FromSeconds(60) };
@@ -444,10 +477,9 @@ internal static class ComfyRunner
 
     /// <summary>The ComfyUI workflow for one picture. SDXL/Pony load one checkpoint; FLUX, Qwen-Image and Qwen-Image-Edit load the model
     /// (a .gguf through ComfyUI-GGUF, or .safetensors), its text encoder and its VAE separately, with each family's own sampling.</summary>
-    internal static JsonObject BuildImageGraph(ComfyUIPlugin plugin, ImageModel model, string prompt, string negative, int steps, int width, int height, string? uploaded, double denoise)
+    internal static JsonObject BuildImageGraph(ComfyUIPlugin plugin, ImageModel model, string prompt, string negative, int steps, int width, int height, string? uploaded, double denoise, long seed)
     {
         string fam = model.Family;
-        long seed = Random.Shared.NextInt64(0, long.MaxValue);
         JsonObject g = new();
         // Links are copied at each use: a JsonNode can only sit under one parent.
         Func<JsonArray> clip, vae, mdl;
@@ -578,10 +610,6 @@ internal static class ComfyRunner
             }
             catch { }
             throw;
-        }
-        finally
-        {
-            if (!plugin.Remote) KeepAlive(plugin.IdleMinutes);
         }
     }
 
