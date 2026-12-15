@@ -82,6 +82,11 @@ public class GenerateImage : Tool
         int height = Height > 0 ? ComfyUIPlugin.Snap(Height) : defaultHeight;
         if (plugin.FindModel(Model) is not { } model)
             return $"Error: there is no model called \"{Model}\". Models: {string.Join(", ", plugin.Models.Select(m => m.Name))}.";
+        if (model.Checkpoint && NotTags(Prompt) is { } why)
+            return $"Error: {model.Name} reads tags, not sentences, and this prompt {why}. Nothing was drawn. Rewrite it as 15-40 short comma-separated tags, " +
+                   "most important first: quality, subject and count, features (hair, eyes, ears, body), outfit, pose, view and framing, background. " +
+                   "e.g. \"masterpiece, best quality, 1girl, solo, long hair, gradient hair, pointed ears, golden eyes, purple crop top, pleated skirt, " +
+                   "standing, full body, front view, white background\". Describe an original character by her features, not by another character's name.";
         int steps  = Steps  > 0 ? Math.Clamp(Steps, 1, 150) : 0;   // 0: the model's own steps, or its family's default
         // The Always avoid list goes on every picture; only the owner, in the app, can have it lifted, and only if the setting allows.
         bool lift = LiftAvoid && plugin.MayLift && IsAdmin;
@@ -100,6 +105,22 @@ public class GenerateImage : Tool
             $"[saved: {filename}, seed {seed}] Not shown to the user yet. You asked for \"{Prompt.Trim()}\". Is it the right subject, with the right colours, clothes, " +
             $"pose and place? Small differences, like the shape of a logo or an object in the background, are fine: show it. If one of those is clearly wrong, call generate_image again with seed={seed} and that one thing fixed, and no reply text. When it is right, " +
             $"call present_image with filename=\"{filename}\" before you say anything about it: the user can't see it until you do.");
+    }
+
+    private static readonly HashSet<string> GLUE_WORDS = new(StringComparer.OrdinalIgnoreCase)
+        { "the", "a", "an", "is", "are", "of", "her", "his", "she", "he", "it", "its", "that", "which", "who", "has", "have", "should", "would", "very", "and", "but", "while" };
+
+    /// <summary>Why a prompt reads as prose rather than tags (SDXL only reads the first ~75 tokens well and was trained on tags), or null if it's fine.</summary>
+    internal static string? NotTags(string prompt)
+    {
+        string[] words = prompt.Split((char[])[' ', '\n', '\t', ','], StringSplitOptions.RemoveEmptyEntries);
+        if (words.Length > 70) return $"is {words.Length} words long, and the model loses everything past about 60";
+        if (words.Length < 12) return null;
+        int commas = prompt.Count(c => c == ',');
+        int glue = words.Count(w => GLUE_WORDS.Contains(w.Trim('.', ';', ':', '(', ')')));
+        if (commas * 5 < words.Length) return "has too few commas, so it reads as sentences";
+        if (glue * 5 > words.Length) return "is mostly sentence words like \"the\", \"is\" and \"her\"";
+        return null;
     }
 
     public override string OnError(Exception error) => $"Error: image generation failed: {error.Message}";
