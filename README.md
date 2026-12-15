@@ -32,6 +32,8 @@ Pictures are saved to the conversation's scratchpad and removed from ComfyUI's o
 
 Families: `sdxl` and `pony` (one checkpoint file), and `flux`, `flux2`, `qwen`, `qwen-edit`, `anima` and `wan` (video), which also name their text encoder (`clip`, plus `clip2` for FLUX.1) and `vae`. Those load `.gguf` files through the [ComfyUI-GGUF](https://github.com/city96/ComfyUI-GGUF) add-on, installed in ComfyUI's `custom_nodes`.
 
+A `flux2` entry can also name a `lora` (a file in `models/loras`) and a `lora_strength` (default 1). List the same model file twice to offer it with and without the LoRA.
+
 ## Settings
 
 Image model, steps, picture size, prompt strength (CFG), sampler and scheduler, how long to keep ComfyUI loaded, and **Always avoid**: tags added to every negative prompt, which only the owner can have lifted for one picture. ComfyUI's output goes to `comfyui.log` in its folder.

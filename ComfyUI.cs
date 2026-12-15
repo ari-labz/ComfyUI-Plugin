@@ -82,7 +82,10 @@ public class ComfyUIPlugin : ScriptPlugin
                 double? Num(string k) => n[k] is JsonValue v && v.TryGetValue(out double d) ? d : null;
                 ImageModel m = new(Str("name"), Str("file"), Str("family").ToLowerInvariant() is { Length: > 0 } f ? f : "sdxl", Str("about"),
                                    (int?)Num("steps"), Num("cfg"), Str("sampler") is { Length: > 0 } sm ? sm : null,
-                                   Str("clip") is { Length: > 0 } c1 ? c1 : null, Str("clip2") is { Length: > 0 } c2 ? c2 : null, Str("vae") is { Length: > 0 } v ? v : null);
+                                   Str("clip") is { Length: > 0 } c1 ? c1 : null, Str("clip2") is { Length: > 0 } c2 ? c2 : null, Str("vae") is { Length: > 0 } v ? v : null,
+                                   Str("lora") is { Length: > 0 } lo ? lo : null, Num("lora_strength") ?? 1.0);
+                if (m.Lora is not null && m.Family != "flux2")
+                    throw new Exception($"{m.Name} in {ModelsFile} has a \"lora\", which only flux2 models can use.");
                 if (!ImageModel.Families.Contains(m.Family))
                     throw new Exception($"{m.Name} in {ModelsFile} has family \"{m.Family}\"; use {string.Join(", ", ImageModel.Families)}.");
                 if (!m.Checkpoint && (m.Clip is null || m.Vae is null || (m.Family == "flux" && m.Clip2 is null)))
@@ -121,7 +124,8 @@ public class ComfyUIPlugin : ScriptPlugin
                 (string? clip, string? clip2, string? vae) = fam switch
                 {
                     "flux"      => (Pick(encoders, "clip_l"), Pick(encoders, "t5"), Pick(vaes, "ae.")),
-                    "flux2"     => (file.Contains("klein", StringComparison.OrdinalIgnoreCase) ? Pick(encoders, "qwen_3_4b") : Pick(encoders, "mistral"), null, Pick(vaes, "flux2")),
+                    "flux2"     => (!file.Contains("klein", StringComparison.OrdinalIgnoreCase) ? Pick(encoders, "mistral")
+                                   : Pick(encoders, file.Contains("9b", StringComparison.OrdinalIgnoreCase) ? "qwen_3_8b" : "qwen_3_4b"), null, Pick(vaes, "flux2")),
                     "qwen" or "qwen-edit" => (Pick(encoders, "qwen_2.5_vl"), null, Pick(vaes, "qwen_image")),
                     "anima"     => (Pick(encoders, "qwen_3_06b"), null, Pick(vaes, "qwen_image")),
                     "wan"       => (Pick(encoders, "umt5"), null, Pick(vaes, "wan")),
@@ -642,6 +646,12 @@ internal static class ComfyRunner
             ["v"] = Node("VAELoader", new() { ["vae_name"] = model.Vae }),
             ["2"] = Node("CLIPTextEncode", new() { ["text"] = prompt, ["clip"] = Link("c", 0) }),
         };
+        string mdl = "1";
+        if (model.Lora is not null)
+        {
+            g["lora"] = Node("LoraLoaderModelOnly", new() { ["model"] = Link("1", 0), ["lora_name"] = model.Lora, ["strength_model"] = model.LoraStrength });
+            mdl = "lora";
+        }
         string cond = "2";
         for (int i = 0; i < references.Count; i++)
         {
@@ -652,7 +662,7 @@ internal static class ComfyRunner
             cond = $"l{i}";
         }
         g["z"]  = Node("ConditioningZeroOut", new() { ["conditioning"] = Link("2", 0) });
-        g["gd"] = Node("CFGGuider", new() { ["model"] = Link("1", 0), ["positive"] = Link(cond, 0), ["negative"] = Link("z", 0), ["cfg"] = model.Cfg ?? (klein ? 1.0 : 4.0) });
+        g["gd"] = Node("CFGGuider", new() { ["model"] = Link(mdl, 0), ["positive"] = Link(cond, 0), ["negative"] = Link("z", 0), ["cfg"] = model.Cfg ?? (klein ? 1.0 : 4.0) });
         g["sm"] = Node("KSamplerSelect", new() { ["sampler_name"] = "euler" });
         g["sg"] = Node("Flux2Scheduler", new() { ["steps"] = steps > 0 ? steps : model.Steps ?? (klein ? 4 : 28), ["width"] = width, ["height"] = height });
         g["no"] = Node("RandomNoise", new() { ["noise_seed"] = seed });
@@ -760,7 +770,8 @@ internal static class ComfyRunner
 
 /// <summary>One model Ari can draw with. Family decides the workflow: sdxl and pony use a checkpoint; others come in later versions.</summary>
 internal sealed record ImageModel(string Name, string File, string Family, string About, int? Steps, double? Cfg, string? Sampler,
-                                  string? Clip = null, string? Clip2 = null, string? Vae = null)
+                                  string? Clip = null, string? Clip2 = null, string? Vae = null,
+                                  string? Lora = null, double LoraStrength = 1.0)
 {
     internal static readonly string[] Families = ["sdxl", "pony", "flux", "flux2", "qwen", "qwen-edit", "anima", "wan"];
     internal const int MAX_REFERENCES = 4;   // FLUX.2's open models hold their quality up to a handful of references
