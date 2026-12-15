@@ -30,7 +30,8 @@ public class GenerateImage : Tool
            "(e.g. \"extra fingers\", \"person\"). Keep it under about 20 tags; a long list weakens it.", Optional = true)]
     public string NegativePrompt = "";
 
-    [Param("Pictures to work from: files the user attached or you made, e.g. [\"front.png\", \"back.png\"]. What happens depends on the model (its usage note " +
+    [Param("Pictures to work from: files the user attached, ones you made, or pictures in your brain by their path in the note " +
+           "(e.g. [\"Images/front.png\", \"Images/face.png\"]; they work as they are). What happens depends on the model (its usage note " +
            "says): models that read references (flux2, qwen-edit) keep the character, outfit or style in them and draw something new around it; flux2 takes up to " +
            "4. Other models only paint over the first one (img2img). Keep the same pictures across retries, or the result drifts further each time.", Optional = true)]
     public List<string> ReferenceImages = new();
