@@ -25,6 +25,7 @@ public class ComfyUIPlugin : ScriptPlugin
         new("sampler", "Sampler and scheduler", PluginSettingType.Text, "ComfyUI's sampler name and scheduler, separated by a space. Empty: euler normal.", "euler normal"),
         new("avoid", "Always avoid", PluginSettingType.Text, "Tags added to every picture's negative prompt, so they never appear unless the owner lifts them for one picture (see the next setting). Empty: nothing extra.", ""),
         new("allow_lift", "Owner may lift Always avoid", PluginSettingType.Toggle, "On: when the owner, chatting in the app, asks for something the Always avoid list blocks, Ari may draw that one picture without it. Never for guests or chat services."),
+        new("look_up", "Look models up online", PluginSettingType.Toggle, "On: each model file's SHA-256 is looked up on Civitai once, so Ari learns its trigger words and the settings its creator recommends. Only the hash is sent. Off: Ari still knows each kind of model's rules, read from the file itself."),
         new("idle", "Unload after (minutes)", PluginSettingType.Text, "Stop ComfyUI after this long without a picture, to free its memory. 0 keeps it loaded. Empty: 10.", "10"),
     ];
 
@@ -66,6 +67,7 @@ public class ComfyUIPlugin : ScriptPlugin
     /// sampler), or, without that file, every installed checkpoint as an SDXL model. The first entry is the default.</summary>
     internal List<ImageModel> Models { get; private set; } = [];
     internal string ModelsFile => Path.Combine(PluginFolder, "models.json");
+    internal string CardsFile => Path.Combine(PluginFolder, "model-cards.json");
 
     internal List<ImageModel> LoadModels(List<string> installed)
     {
@@ -81,8 +83,8 @@ public class ComfyUIPlugin : ScriptPlugin
                 ImageModel m = new(Str("name"), Str("file"), Str("family").ToLowerInvariant() is { Length: > 0 } f ? f : "sdxl", Str("about"),
                                    (int?)Num("steps"), Num("cfg"), Str("sampler") is { Length: > 0 } sm ? sm : null,
                                    Str("clip") is { Length: > 0 } c1 ? c1 : null, Str("clip2") is { Length: > 0 } c2 ? c2 : null, Str("vae") is { Length: > 0 } v ? v : null);
-                if (m.Family is not ("sdxl" or "pony" or "flux" or "qwen" or "qwen-edit" or "wan"))
-                    throw new Exception($"{m.Name} in {ModelsFile} has family \"{m.Family}\"; use sdxl, pony, flux, qwen, qwen-edit or wan.");
+                if (!ImageModel.Families.Contains(m.Family))
+                    throw new Exception($"{m.Name} in {ModelsFile} has family \"{m.Family}\"; use {string.Join(", ", ImageModel.Families)}.");
                 if (!m.Checkpoint && (m.Clip is null || m.Vae is null || (m.Family == "flux" && m.Clip2 is null)))
                     throw new Exception($"{m.Name} in {ModelsFile} needs \"clip\"{(m.Family == "flux" ? ", \"clip2\"" : "")} and \"vae\" files.");
                 if (m.Name.Length == 0 || m.File.Length == 0) throw new Exception($"Every model in {ModelsFile} needs a name and a file.");
@@ -91,9 +93,62 @@ public class ComfyUIPlugin : ScriptPlugin
         }
         else
             list = installed.OrderBy(f => f.Equals(Checkpoint, StringComparison.OrdinalIgnoreCase) ? 0 : 1)   // the chosen image model first: it's the default
-                            .Select(f => new ImageModel(Path.GetFileNameWithoutExtension(f), f, "sdxl", "", null, null, null)).ToList();
+                            .Select(f => new ImageModel(Path.GetFileNameWithoutExtension(f), f,
+                                ModelInspector.Detect(Path.Combine(CheckpointsDir, f)) is "pony" ? "pony" : "sdxl", "", null, null, null)).ToList();
+        // Every other model in models/unet and models/diffusion_models joins by itself: its kind is read from the file and its text
+        // encoder and VAE are picked from what's installed, so a model someone drops in works without anyone writing a models.json entry.
+        if (!Remote)
+            foreach (ImageModel found in Discover())
+                if (!list.Any(m => m.File.Equals(found.File, StringComparison.OrdinalIgnoreCase)))
+                    list.Add(found);
         return list;
     }
+
+    /// <summary>Models outside models/checkpoints that ARI can draw with, each paired with the text encoder and VAE its kind needs.</summary>
+    internal List<ImageModel> Discover()
+    {
+        List<ImageModel> found = [];
+        string Models(string sub) => Path.Combine(Folder, "models", sub);
+        List<string> encoders = Files(Models("text_encoders")).Concat(Files(Models("clip"))).ToList();
+        List<string> vaes = Files(Models("vae"));
+        string? Pick(List<string> pool, params string[] parts) =>
+            pool.FirstOrDefault(f => parts.All(p => f.Contains(p, StringComparison.OrdinalIgnoreCase)));
+
+        foreach (string dir in new[] { "diffusion_models", "unet" })
+            foreach (string file in Files(Models(dir)))
+            {
+                string? fam = ModelInspector.Detect(Path.Combine(Models(dir), file));
+                (string? clip, string? clip2, string? vae) = fam switch
+                {
+                    "flux"      => (Pick(encoders, "clip_l"), Pick(encoders, "t5"), Pick(vaes, "ae.")),
+                    "flux2"     => (file.Contains("klein", StringComparison.OrdinalIgnoreCase) ? Pick(encoders, "qwen_3_4b") : Pick(encoders, "mistral"), null, Pick(vaes, "flux2")),
+                    "qwen" or "qwen-edit" => (Pick(encoders, "qwen_2.5_vl"), null, Pick(vaes, "qwen_image")),
+                    "anima"     => (Pick(encoders, "qwen_3_06b"), null, Pick(vaes, "qwen_image")),
+                    "wan"       => (Pick(encoders, "umt5"), null, Pick(vaes, "wan")),
+                    _ => (null, null, null),
+                };
+                if (fam is null || clip is null || vae is null || (fam == "flux" && clip2 is null))
+                    continue;   // a kind ARI can't draw with yet, or its text encoder or VAE isn't installed
+                string name = Regex.Replace(Path.GetFileNameWithoutExtension(file).ToLowerInvariant(), @"[^a-z0-9.]+", "-").Trim('-');
+                found.Add(new ImageModel(name, file, fam, "", null, null, null, clip, clip2, vae));
+            }
+        return found;
+    }
+
+    private static List<string> Files(string dir) => Directory.Exists(dir)
+        ? Directory.EnumerateFiles(dir, "*", SearchOption.AllDirectories)
+            .Where(f => f.EndsWith(".safetensors", StringComparison.OrdinalIgnoreCase) || f.EndsWith(".gguf", StringComparison.OrdinalIgnoreCase))
+            .Select(f => Path.GetRelativePath(dir, f).Replace('\\', '/')).OrderBy(f => f, StringComparer.OrdinalIgnoreCase).ToList()
+        : [];
+
+    /// <summary>Where a model's file sits: a checkpoint in models/checkpoints, anything else in models/unet or models/diffusion_models.</summary>
+    internal string ModelPath(ImageModel m) => m.Checkpoint
+        ? Path.Combine(CheckpointsDir, m.File)
+        : new[] { "unet", "diffusion_models" }.Select(d => Path.Combine(Folder, "models", d, m.File)).FirstOrDefault(File.Exists)
+          ?? Path.Combine(Folder, "models", "unet", m.File);
+
+    /// <summary>How to use a model: its kind's rules plus what its own page says, or just the kind's rules if it hasn't been looked up.</summary>
+    internal string Usage(ImageModel m) => (ModelCards.Get(m.File) ?? new ModelCard()).Usage(m.Family);
 
     internal ImageModel? FindModel(string? name) => string.IsNullOrWhiteSpace(name)
         ? Models.FirstOrDefault()
@@ -136,6 +191,11 @@ public class ComfyUIPlugin : ScriptPlugin
         // A models.json entry whose files aren't installed is left out (its family's other files are checked when it draws).
         Models = Models.Where(m => !m.Checkpoint || models.Contains(m.File, StringComparer.OrdinalIgnoreCase)).ToList();
         if (Models.Count == 0) throw new Exception($"None of the models in {ModelsFile} is installed. Installed: {string.Join(", ", models)}.");
+
+        // Each model's usage card: its kind read from the file, and its own page found by hash (in the background). A remote ComfyUI's files
+        // can't be read from here, so there the kind comes from models.json alone.
+        if (!Remote)
+            ModelCards.Refresh(this, Models.Select(m => (m.File, ModelPath(m))), Flag("look_up"));
 
         if (!Remote && IdleMinutes == 0) await ComfyRunner.EnsureRunning(Folder);
         StatusText = $"{Models.Count} model{(Models.Count == 1 ? "" : "s")}: {string.Join(", ", Models.Select(m => m.Name))}" + (Remote ? " on " + BaseUrl : ComfyRunner.IsRunning ? " (loaded)" : " (loads on the first picture)");
@@ -397,17 +457,18 @@ internal static class ComfyRunner
 
     /// <summary>Draws one picture and returns its PNG bytes. With a reference image it is img2img: the reference is scaled to the size and
     /// used as the starting point, and <paramref name="denoise"/> says how far to move from it.</summary>
-    internal static async Task<byte[]> Draw(ComfyUIPlugin plugin, ImageModel model, string prompt, string negative, int steps, int width, int height, string? reference, double denoise, long seed, CancellationToken ct)
+    internal static async Task<byte[]> Draw(ComfyUIPlugin plugin, ImageModel model, string prompt, string negative, int steps, int width, int height, IReadOnlyList<string> references, double denoise, long seed, CancellationToken ct)
     {
         if (model.Video) throw new Exception($"{model.Name} makes video: use generate_video.");
-        if (model.Family == "qwen-edit" && reference is null) throw new Exception($"{model.Name} edits a picture: give it one in reference_images.");
+        if (model.Family == "qwen-edit" && references.Count == 0) throw new Exception($"{model.Name} edits a picture: give it one in reference_images.");
+        string? reference = references.FirstOrDefault();
         using IDisposable? inUse = plugin.Remote ? null : new InUse(plugin.IdleMinutes);
         if (!plugin.Remote) await EnsureRunning(plugin.Folder);
         string url = plugin.BaseUrl;
         using HttpClient http = new() { Timeout = TimeSpan.FromSeconds(60) };
 
         string? uploaded = null;
-        if (reference is not null)
+        if (reference is not null && model.Family != "flux2")
         {
             using MultipartFormDataContent form = new();
             form.Add(new ByteArrayContent(await File.ReadAllBytesAsync(reference, ct)), "image", Path.GetFileName(reference));
@@ -417,7 +478,17 @@ internal static class ComfyRunner
             uploaded = JsonNode.Parse(await up.Content.ReadAsStringAsync(ct))?["name"]?.GetValue<string>();
         }
 
-        JsonObject graph = BuildImageGraph(plugin, model, prompt, negative, steps, width, height, uploaded, denoise, seed);
+        JsonObject graph;
+        if (model.Family == "flux2")
+        {
+            // FLUX.2 reads every reference as something to keep (a character, an outfit, a style) and draws a new picture around them.
+            List<string> all = [];
+            foreach (string r in references.Take(ImageModel.MAX_REFERENCES))
+                all.Add(await Upload(http, url, r, ct) ?? throw new Exception("ComfyUI wouldn't take a reference picture."));
+            graph = BuildFlux2Graph(model, prompt, steps, width, height, all, seed);
+        }
+        else
+            graph = BuildImageGraph(plugin, model, prompt, negative, steps, width, height, uploaded, denoise, seed);
         return (await RunGraph(plugin, graph, http, url, ct)).First(f => f.Name.EndsWith(".png", StringComparison.OrdinalIgnoreCase)).Bytes;
     }
 
@@ -493,9 +564,12 @@ internal static class ComfyRunner
             g["1"] = model.File.EndsWith(".gguf", StringComparison.OrdinalIgnoreCase)
                 ? Node("UnetLoaderGGUF", new() { ["unet_name"] = model.File })
                 : Node("UNETLoader", new() { ["unet_name"] = model.File, ["weight_dtype"] = "default" });
-            g["c"] = fam == "flux"
-                ? Node("DualCLIPLoader", new() { ["clip_name1"] = model.Clip, ["clip_name2"] = model.Clip2, ["type"] = "flux" })
-                : Node("CLIPLoader", new() { ["clip_name"] = model.Clip, ["type"] = "qwen_image" });
+            g["c"] = fam switch
+            {
+                "flux"  => Node("DualCLIPLoader", new() { ["clip_name1"] = model.Clip, ["clip_name2"] = model.Clip2, ["type"] = "flux" }),
+                "anima" => Node("CLIPLoader", new() { ["clip_name"] = model.Clip, ["type"] = "stable_diffusion" }),
+                _       => Node("CLIPLoader", new() { ["clip_name"] = model.Clip, ["type"] = "qwen_image" }),
+            };
             g["v"] = Node("VAELoader", new() { ["vae_name"] = model.Vae });
             clip = () => Link("c", 0); vae = () => Link("v", 0); mdl = () => Link("1", 0);
             if (fam is "qwen" or "qwen-edit")
@@ -536,6 +610,8 @@ internal static class ComfyRunner
         (int dSteps, double dCfg, string dSampler) = fam switch
         {
             "flux" => (4, 1.0, "euler simple"),
+            // Anima Turbo is distilled to a few steps at CFG 1; the full model wants more steps and real guidance.
+            "anima" => model.File.Contains("turbo", StringComparison.OrdinalIgnoreCase) ? (10, 1.0, "er_sde simple") : (30, 4.5, "er_sde simple"),
             "qwen" or "qwen-edit" => (20, 2.5, "euler simple"),
             _ => (plugin.Steps, plugin.Cfg, plugin.Sampler + " " + plugin.Scheduler),
         };
@@ -549,6 +625,41 @@ internal static class ComfyRunner
         });
         g["6"] = Node("VAEDecode", new() { ["samples"] = Link("5", 0), ["vae"] = vae() });
         g["7"] = Node("SaveImage", new() { ["images"] = Link("6", 0), ["filename_prefix"] = "ari" });
+        return g;
+    }
+
+    /// <summary>The FLUX.2 workflow: each reference is encoded and chained onto the prompt with ReferenceLatent, and the picture is drawn
+    /// with FLUX.2's own scheduler. klein is distilled (a few steps, CFG 1); dev takes more steps. FLUX.2 has no negative prompt.</summary>
+    internal static JsonObject BuildFlux2Graph(ImageModel model, string prompt, int steps, int width, int height, List<string> references, long seed)
+    {
+        bool klein = model.File.Contains("klein", StringComparison.OrdinalIgnoreCase);
+        JsonObject g = new()
+        {
+            ["1"] = model.File.EndsWith(".gguf", StringComparison.OrdinalIgnoreCase)
+                ? Node("UnetLoaderGGUF", new() { ["unet_name"] = model.File })
+                : Node("UNETLoader", new() { ["unet_name"] = model.File, ["weight_dtype"] = "default" }),
+            ["c"] = Node("CLIPLoader", new() { ["clip_name"] = model.Clip, ["type"] = "flux2" }),
+            ["v"] = Node("VAELoader", new() { ["vae_name"] = model.Vae }),
+            ["2"] = Node("CLIPTextEncode", new() { ["text"] = prompt, ["clip"] = Link("c", 0) }),
+        };
+        string cond = "2";
+        for (int i = 0; i < references.Count; i++)
+        {
+            g[$"r{i}"] = Node("LoadImage", new() { ["image"] = references[i] });
+            g[$"s{i}"] = Node("ImageScaleToTotalPixels", new() { ["image"] = Link($"r{i}", 0), ["upscale_method"] = "lanczos", ["megapixels"] = 1.0, ["resolution_steps"] = 16 });
+            g[$"e{i}"] = Node("VAEEncode", new() { ["pixels"] = Link($"s{i}", 0), ["vae"] = Link("v", 0) });
+            g[$"l{i}"] = Node("ReferenceLatent", new() { ["conditioning"] = Link(cond, 0), ["latent"] = Link($"e{i}", 0) });
+            cond = $"l{i}";
+        }
+        g["z"]  = Node("ConditioningZeroOut", new() { ["conditioning"] = Link("2", 0) });
+        g["gd"] = Node("CFGGuider", new() { ["model"] = Link("1", 0), ["positive"] = Link(cond, 0), ["negative"] = Link("z", 0), ["cfg"] = model.Cfg ?? (klein ? 1.0 : 4.0) });
+        g["sm"] = Node("KSamplerSelect", new() { ["sampler_name"] = "euler" });
+        g["sg"] = Node("Flux2Scheduler", new() { ["steps"] = steps > 0 ? steps : model.Steps ?? (klein ? 4 : 28), ["width"] = width, ["height"] = height });
+        g["no"] = Node("RandomNoise", new() { ["noise_seed"] = seed });
+        g["4"]  = Node("EmptyFlux2LatentImage", new() { ["width"] = width, ["height"] = height, ["batch_size"] = 1 });
+        g["5"]  = Node("SamplerCustomAdvanced", new() { ["noise"] = Link("no", 0), ["guider"] = Link("gd", 0), ["sampler"] = Link("sm", 0), ["sigmas"] = Link("sg", 0), ["latent_image"] = Link("4", 0) });
+        g["6"]  = Node("VAEDecode", new() { ["samples"] = Link("5", 0), ["vae"] = Link("v", 0) });
+        g["7"]  = Node("SaveImage", new() { ["images"] = Link("6", 0), ["filename_prefix"] = "ari" });
         return g;
     }
 
@@ -588,8 +699,12 @@ internal static class ComfyRunner
                         {
                             string name = f?["filename"]?.GetValue<string>() ?? "";
                             if (name.Length == 0 || f?["type"]?.GetValue<string>() == "temp") continue;
-                            string view = $"{url}/view?filename={Uri.EscapeDataString(name)}&subfolder={Uri.EscapeDataString(f?["subfolder"]?.GetValue<string>() ?? "")}&type=output";
+                            string sub = f?["subfolder"]?.GetValue<string>() ?? "";
+                            string view = $"{url}/view?filename={Uri.EscapeDataString(name)}&subfolder={Uri.EscapeDataString(sub)}&type=output";
                             files.Add((name, await http.GetByteArrayAsync(view, ct)));
+                            // The picture now lives in the conversation's scratchpad, which goes when the thread closes: don't keep a copy in
+                            // ComfyUI's output folder. A remote ComfyUI's folder isn't ours to touch.
+                            if (!plugin.Remote) DeleteOutput(plugin.Folder, sub, name);
                         }
                 if (files.Count == 0) throw new Exception("ComfyUI finished without saving anything.");
                 return files;
@@ -611,6 +726,17 @@ internal static class ComfyRunner
             catch { }
             throw;
         }
+    }
+
+    private static void DeleteOutput(string folder, string subfolder, string name)
+    {
+        try
+        {
+            string output = Path.GetFullPath(Path.Combine(folder, "output"));
+            string file = Path.GetFullPath(Path.Combine(output, subfolder, name));
+            if (file.StartsWith(output + Path.DirectorySeparatorChar, StringComparison.Ordinal) && File.Exists(file)) File.Delete(file);
+        }
+        catch { }   // a file ComfyUI still holds open stays; the picture itself is already saved
     }
 
     private static JsonObject Node(string type, JsonObject inputs) => new() { ["class_type"] = type, ["inputs"] = inputs };
@@ -636,6 +762,9 @@ internal static class ComfyRunner
 internal sealed record ImageModel(string Name, string File, string Family, string About, int? Steps, double? Cfg, string? Sampler,
                                   string? Clip = null, string? Clip2 = null, string? Vae = null)
 {
+    internal static readonly string[] Families = ["sdxl", "pony", "flux", "flux2", "qwen", "qwen-edit", "anima", "wan"];
+    internal const int MAX_REFERENCES = 4;   // FLUX.2's open models hold their quality up to a handful of references
     internal bool Checkpoint => Family is "sdxl" or "pony";   // everything in one file; other families name their text encoder and VAE
+    internal bool ReadsReferences => Family is "flux2" or "qwen-edit";
     internal bool Video => Family == "wan";
 }

@@ -9,13 +9,19 @@ The plugin only switches on when there is an image model to draw with. Without o
 
 ## Tools
 
-- `generate_image`: text-to-image, or img2img from a picture in the conversation. The picture goes to Ari first, so she checks it against what she asked for before anyone sees it.
+- `generate_image`: text-to-image, or from pictures in the conversation. Models that read references (FLUX.2, Qwen-Image-Edit) keep the character, outfit or style in up to 4 pictures and draw something new around them; other models paint over the first picture (img2img). The picture goes to Ari first, so she checks it against what she asked for before anyone sees it.
 - `present_image` (built into ARI) then shows it in the app, or sends it as an attachment on Discord.
 - `generate_video`: a short clip (1-5 s, no sound) with a Wan model, from text or a starting picture. Ari checks a still from the middle, then sends the MP4 with `deliver_file`.
 
 ## Models
 
-Ari can choose the model for each picture. List them in `models.json` in the plugin's folder: the first is the default, and each note tells Ari what the model is good at.
+Ari can choose the model for each picture, and knows how to use each one. Every model in `models/checkpoints`, `models/unet` and `models/diffusion_models` is found by itself: its kind (SDXL, Pony, FLUX.1, FLUX.2, Qwen-Image, Qwen-Image-Edit, Anima, Wan) is read from the file's own layer names, and its text encoder and VAE are picked from what's installed. Each kind comes with a usage card: tags or sentences, whether it reads references, and good settings. Prompts written as sentences for a tag model are sent back with an example, and a reference sent to a model that can only paint over it points Ari to one that reads references.
+
+With **Look models up online** on, each file's SHA-256 is looked up on Civitai once, so Ari also learns the model's trigger words and the settings its creator recommends. Only the hash is sent.
+
+Pictures are saved to the conversation's scratchpad and removed from ComfyUI's output folder, so they go when the conversation does.
+
+`models.json` in the plugin's folder is optional: use it to name models, choose the default, add notes or override settings. List them in `models.json` in the plugin's folder: the first is the default, and each note tells Ari what the model is good at.
 
 ```json
 [
@@ -24,7 +30,7 @@ Ari can choose the model for each picture. List them in `models.json` in the plu
 ]
 ```
 
-Without the file, every installed checkpoint is offered, with the Image model setting as the default. Families: `sdxl` and `pony` (one checkpoint file), and `flux`, `qwen`, `qwen-edit` and `wan` (video), which also name their text encoder (`clip`, plus `clip2` for FLUX) and `vae`. Those load `.gguf` files through the [ComfyUI-GGUF](https://github.com/city96/ComfyUI-GGUF) add-on, installed in ComfyUI's `custom_nodes`.
+Families: `sdxl` and `pony` (one checkpoint file), and `flux`, `flux2`, `qwen`, `qwen-edit`, `anima` and `wan` (video), which also name their text encoder (`clip`, plus `clip2` for FLUX.1) and `vae`. Those load `.gguf` files through the [ComfyUI-GGUF](https://github.com/city96/ComfyUI-GGUF) add-on, installed in ComfyUI's `custom_nodes`.
 
 ## Settings
 

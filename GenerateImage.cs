@@ -30,8 +30,9 @@ public class GenerateImage : Tool
            "(e.g. \"extra fingers\", \"person\"). Keep it under about 20 tags; a long list weakens it.", Optional = true)]
     public string NegativePrompt = "";
 
-    [Param("A picture to start from (img2img): a file the user attached or one you made, e.g. [\"photo.png\"]. Only the first is used. " +
-           "Use it whenever the user gives a picture to work from. Keep the same starting picture across retries, or the result drifts further each time.", Optional = true)]
+    [Param("Pictures to work from: files the user attached or you made, e.g. [\"front.png\", \"back.png\"]. What happens depends on the model (its usage note " +
+           "says): models that read references (flux2, qwen-edit) keep the character, outfit or style in them and draw something new around it; flux2 takes up to " +
+           "4. Other models only paint over the first one (img2img). Keep the same pictures across retries, or the result drifts further each time.", Optional = true)]
     public List<string> ReferenceImages = new();
 
     [Param("With a starting picture, how much to change it: 0.2-0.35 keeps the layout and only touches up; 0.45-0.6 restyles but keeps the shapes; " +
@@ -55,7 +56,8 @@ public class GenerateImage : Tool
 
     /// <summary>The installed models and what each is good at, so Ari can choose.</summary>
     public override string? DescriptionExtra => ComfyUIPlugin.Current is { State: PluginState.Running, Models.Count: > 0 } p
-        ? "Models (pass the name in model): " + string.Join("; ", p.Models.Where(m => !m.Video).Select((m, i) => $"{m.Name} [{m.Family}]{(i == 0 ? " (default)" : "")}" + (m.About.Length > 0 ? $": {m.About}" : ""))) + "."
+        ? "Models (pass the name in model), each with how to use it:\n" + string.Join("\n", p.Models.Where(m => !m.Video).Select((m, i) =>
+            $"- {m.Name}{(i == 0 ? " (default)" : "")}" + (m.About.Length > 0 ? $": {m.About}" : "") + $". How to use it: {p.Usage(m)}"))
         : null;
 
     public override async Task<string> Run()
@@ -64,39 +66,51 @@ public class GenerateImage : Tool
             return "Error: image generation isn't available right now. See the ComfyUI plugin's page.";
 
         // A reference is looked for in the project first, then the scratchpad, where attachments land.
-        string? reference = null;
+        List<string> references = [];
         // Older ARI passes a JSON array sent as text ("[\"Xy.png\"]") through as one name, brackets and all: strip those so the file is found.
         List<string> names = ReferenceImages.SelectMany(n => (n ?? "").Split(','))
             .Select(n => n.Trim().Trim('[', ']').Trim().Trim('"', '\'').Trim()).Where(n => n.Length > 0).ToList();
+        List<string> missing = [];
         foreach (string name in names)
         {
             string[] places = Path.IsPathRooted(name) ? [name] : [Path.Combine(WorkingFolder, name), Path.Combine(ScratchpadFolder, name)];
-            reference = places.FirstOrDefault(File.Exists);
-            if (reference is not null) break;
+            if (places.FirstOrDefault(File.Exists) is { } found)
+                references.Add(found);
+            else
+                missing.Add(name);
         }
-        if (names.Count > 0 && reference is null)
-            return $"Error: couldn't find {string.Join(", ", names)} in the project or the scratchpad.";
+        if (missing.Count > 0)
+            return $"Error: couldn't find {string.Join(", ", missing)} in the project or the scratchpad.";
+        string? reference = references.FirstOrDefault();
 
         (int defaultWidth, int defaultHeight) = plugin.Size;
         int width  = Width  > 0 ? ComfyUIPlugin.Snap(Width)  : defaultWidth;
         int height = Height > 0 ? ComfyUIPlugin.Snap(Height) : defaultHeight;
         if (plugin.FindModel(Model) is not { } model)
             return $"Error: there is no model called \"{Model}\". Models: {string.Join(", ", plugin.Models.Select(m => m.Name))}.";
+        double denoise_ = Denoise >= 0 ? Math.Clamp(Denoise, 0.05, 1.0) : 0.75;
         if (model.Checkpoint && NotTags(Prompt) is { } why)
             return $"Error: {model.Name} reads tags, not sentences, and this prompt {why}. Nothing was drawn. Rewrite it as 15-40 short comma-separated tags, " +
                    "most important first: quality, subject and count, features (hair, eyes, ears, body), outfit, pose, view and framing, background. " +
                    "e.g. \"masterpiece, best quality, 1girl, solo, long hair, gradient hair, pointed ears, golden eyes, purple crop top, pleated skirt, " +
-                   "standing, full body, front view, white background\". Describe an original character by her features, not by another character's name.";
+                   "standing, full body, front view, white background\". Describe an original character by her features, not by another character's name. " +
+                   $"How to use {model.Name}: {plugin.Usage(model)}";
+        if (reference is not null && model.Checkpoint && denoise_ > 0.6
+            && (plugin.Models.FirstOrDefault(m => m.Family == "flux2") ?? plugin.Models.FirstOrDefault(m => m.Family == "qwen-edit")) is { } editor)
+            return $"Error: {model.Name} doesn't read a reference picture as a character: at this strength it would lose her look, and at a low one it " +
+                   $"repaints the same picture. Nothing was drawn. To draw the same character in a new pose or view, use model=\"{editor.Name}\" with the picture in " +
+                   $"reference_images and a plain-English prompt like \"The character in the reference images, alone, sitting on a stool, side view, full body; keep her " +
+                   "hair, eyes and outfit identical.\" Use this model with a reference only to touch a picture up (denoise 0.2-0.45).";
         int steps  = Steps  > 0 ? Math.Clamp(Steps, 1, 150) : 0;   // 0: the model's own steps, or its family's default
         // The Always avoid list goes on every picture; only the owner, in the app, can have it lifted, and only if the setting allows.
         bool lift = LiftAvoid && plugin.MayLift && IsAdmin;
         string negative = NegativePrompt.Trim();
         if (!lift && plugin.Avoid.Length > 0) negative = negative.Length > 0 ? $"{plugin.Avoid}, {negative}" : plugin.Avoid;
-        double denoise = Denoise >= 0 ? Math.Clamp(Denoise, 0.05, 1.0) : 0.75;
+
 
         long seed = Seed >= 0 ? Seed : Random.Shared.Next(1, NEW_SEEDS_BELOW);
 
-        byte[] png = await ComfyRunner.Draw(plugin, model, Prompt.Trim(), negative, steps, width, height, reference, denoise, seed, Cancelled);
+        byte[] png = await ComfyRunner.Draw(plugin, model, Prompt.Trim(), negative, steps, width, height, references, denoise_, seed, Cancelled);
 
         string filename = $"ari-{DateTime.UtcNow:yyyyMMdd-HHmmss-fff}.png";
         await File.WriteAllBytesAsync(Path.Combine(ScratchpadFolder, filename), png, Cancelled);
