@@ -21,6 +21,14 @@ With **Look models up online** on, each file's SHA-256 is looked up on Civitai o
 
 Pictures are saved to the conversation's scratchpad and removed from ComfyUI's output folder, so they go when the conversation does.
 
+LoRAs are chosen per picture, on top of the model. List them in `loras.json` in the plugin's folder, with the files in ComfyUI's `models/loras`. A LoRA only works with models of its own family (sdxl and pony share one):
+
+```json
+[
+  { "name": "hero", "file": "hero.safetensors", "family": "sdxl", "trigger": "hero_char", "strength": 1.0, "about": "draws my hero character" }
+]
+```
+
 `models.json` in the plugin's folder is optional: use it to name models, choose the default, add notes or override settings. List them in `models.json` in the plugin's folder: the first is the default, and each note tells Ari what the model is good at.
 
 ```json

@@ -69,6 +69,27 @@ public class ComfyUIPlugin : ScriptPlugin
     internal string ModelsFile => Path.Combine(PluginFolder, "models.json");
     internal string CardsFile => Path.Combine(PluginFolder, "model-cards.json");
 
+    internal string LorasFile => Path.Combine(PluginFolder, "loras.json");
+
+    /// <summary>The LoRAs Ari can add to a picture, from loras.json in the plugin's folder (name, file, family, trigger, strength, about).
+    /// Read on each use, so a new one needs no reload.</summary>
+    internal List<LoraEntry> LoadLoras()
+    {
+        if (!File.Exists(LorasFile)) return [];
+        JsonArray arr = JsonNode.Parse(File.ReadAllText(LorasFile)) as JsonArray ?? throw new Exception($"{LorasFile} should be a JSON list of LoRAs.");
+        List<LoraEntry> list = [];
+        foreach (JsonNode? n in arr)
+        {
+            if (n is null) continue;
+            string Str(string k) => n[k]?.GetValue<string>()?.Trim() ?? "";
+            double strength = n["strength"] is JsonValue v && v.TryGetValue(out double d) ? d : 1.0;
+            LoraEntry l = new(Str("name"), Str("file"), Str("family").ToLowerInvariant() is { Length: > 0 } f ? f : "sdxl", Str("trigger"), strength, Str("about"));
+            if (l.Name.Length == 0 || l.File.Length == 0) throw new Exception($"Every LoRA in {LorasFile} needs a name and a file.");
+            list.Add(l);
+        }
+        return list;
+    }
+
     internal List<ImageModel> LoadModels(List<string> installed)
     {
         List<ImageModel> list = [];
@@ -85,7 +106,7 @@ public class ComfyUIPlugin : ScriptPlugin
                                    Str("clip") is { Length: > 0 } c1 ? c1 : null, Str("clip2") is { Length: > 0 } c2 ? c2 : null, Str("vae") is { Length: > 0 } v ? v : null,
                                    Str("lora") is { Length: > 0 } lo ? lo : null, Num("lora_strength") ?? 1.0);
                 if (m.Lora is not null && m.Family != "flux2")
-                    throw new Exception($"{m.Name} in {ModelsFile} has a \"lora\", which only flux2 models can use.");
+                    throw new Exception($"{m.Name} in {ModelsFile} has a \"lora\", which only flux2 models can use. Put other LoRAs in loras.json.");
                 if (!ImageModel.Families.Contains(m.Family))
                     throw new Exception($"{m.Name} in {ModelsFile} has family \"{m.Family}\"; use {string.Join(", ", ImageModel.Families)}.");
                 if (!m.Checkpoint && (m.Clip is null || m.Vae is null || (m.Family == "flux" && m.Clip2 is null)))
@@ -461,7 +482,7 @@ internal static class ComfyRunner
 
     /// <summary>Draws one picture and returns its PNG bytes. With a reference image it is img2img: the reference is scaled to the size and
     /// used as the starting point, and <paramref name="denoise"/> says how far to move from it.</summary>
-    internal static async Task<byte[]> Draw(ComfyUIPlugin plugin, ImageModel model, string prompt, string negative, int steps, int width, int height, IReadOnlyList<string> references, double denoise, long seed, CancellationToken ct)
+    internal static async Task<byte[]> Draw(ComfyUIPlugin plugin, ImageModel model, string prompt, string negative, int steps, int width, int height, IReadOnlyList<string> references, double denoise, long seed, CancellationToken ct, List<LoraEntry>? loras = null)
     {
         if (model.Video) throw new Exception($"{model.Name} makes video: use generate_video.");
         if (model.Family == "qwen-edit" && references.Count == 0) throw new Exception($"{model.Name} edits a picture: give it one in reference_images.");
@@ -489,10 +510,10 @@ internal static class ComfyRunner
             List<string> all = [];
             foreach (string r in references.Take(ImageModel.MAX_REFERENCES))
                 all.Add(await Upload(http, url, r, ct) ?? throw new Exception("ComfyUI wouldn't take a reference picture."));
-            graph = BuildFlux2Graph(model, prompt, steps, width, height, all, seed);
+            graph = BuildFlux2Graph(model, prompt, steps, width, height, all, seed, loras);
         }
         else
-            graph = BuildImageGraph(plugin, model, prompt, negative, steps, width, height, uploaded, denoise, seed);
+            graph = BuildImageGraph(plugin, model, prompt, negative, steps, width, height, uploaded, denoise, seed, loras);
         return (await RunGraph(plugin, graph, http, url, ct)).First(f => f.Name.EndsWith(".png", StringComparison.OrdinalIgnoreCase)).Bytes;
     }
 
@@ -552,7 +573,7 @@ internal static class ComfyRunner
 
     /// <summary>The ComfyUI workflow for one picture. SDXL/Pony load one checkpoint; FLUX, Qwen-Image and Qwen-Image-Edit load the model
     /// (a .gguf through ComfyUI-GGUF, or .safetensors), its text encoder and its VAE separately, with each family's own sampling.</summary>
-    internal static JsonObject BuildImageGraph(ComfyUIPlugin plugin, ImageModel model, string prompt, string negative, int steps, int width, int height, string? uploaded, double denoise, long seed)
+    internal static JsonObject BuildImageGraph(ComfyUIPlugin plugin, ImageModel model, string prompt, string negative, int steps, int width, int height, string? uploaded, double denoise, long seed, List<LoraEntry>? loras = null)
     {
         string fam = model.Family;
         JsonObject g = new();
@@ -581,6 +602,18 @@ internal static class ComfyRunner
                 g["m"] = Node("ModelSamplingAuraFlow", new() { ["model"] = Link("1", 0), ["shift"] = fam == "qwen" ? 3.1 : 3.0 });
                 mdl = () => Link("m", 0);
             }
+        }
+
+        // Each LoRA is stacked on the one before. A checkpoint's LoRAs also adjust its text encoder.
+        for (int i = 0; loras is not null && i < loras.Count; i++)
+        {
+            string node = $"lora{i}";
+            Func<JsonArray> before = mdl, beforeClip = clip;
+            g[node] = model.Checkpoint
+                ? Node("LoraLoader", new() { ["model"] = before(), ["clip"] = beforeClip(), ["lora_name"] = loras[i].File, ["strength_model"] = loras[i].Strength, ["strength_clip"] = loras[i].Strength })
+                : Node("LoraLoaderModelOnly", new() { ["model"] = before(), ["lora_name"] = loras[i].File, ["strength_model"] = loras[i].Strength });
+            mdl = () => Link(node, 0);
+            if (model.Checkpoint) clip = () => Link(node, 1);
         }
 
         // Starting picture: Qwen-Image-Edit takes it about 1 megapixel at its own shape and reads it as an instruction; the others scale it to the size.
@@ -634,7 +667,7 @@ internal static class ComfyRunner
 
     /// <summary>The FLUX.2 workflow: each reference is encoded and chained onto the prompt with ReferenceLatent, and the picture is drawn
     /// with FLUX.2's own scheduler. klein is distilled (a few steps, CFG 1); dev takes more steps. FLUX.2 has no negative prompt.</summary>
-    internal static JsonObject BuildFlux2Graph(ImageModel model, string prompt, int steps, int width, int height, List<string> references, long seed)
+    internal static JsonObject BuildFlux2Graph(ImageModel model, string prompt, int steps, int width, int height, List<string> references, long seed, List<LoraEntry>? loras = null)
     {
         bool klein = model.File.Contains("klein", StringComparison.OrdinalIgnoreCase);
         JsonObject g = new()
@@ -651,6 +684,11 @@ internal static class ComfyRunner
         {
             g["lora"] = Node("LoraLoaderModelOnly", new() { ["model"] = Link("1", 0), ["lora_name"] = model.Lora, ["strength_model"] = model.LoraStrength });
             mdl = "lora";
+        }
+        for (int i = 0; loras is not null && i < loras.Count; i++)
+        {
+            g[$"lora{i}"] = Node("LoraLoaderModelOnly", new() { ["model"] = Link(mdl, 0), ["lora_name"] = loras[i].File, ["strength_model"] = loras[i].Strength });
+            mdl = $"lora{i}";
         }
         string cond = "2";
         for (int i = 0; i < references.Count; i++)
@@ -766,6 +804,12 @@ internal static class ComfyRunner
         await output;
         if (p.ExitCode != 0) { string err = (await error).Trim(); throw new Exception($"Installing ComfyUI's packages failed: {(err.Length > 400 ? err[^400..] : err)}"); }
     }
+}
+
+/// <summary>One LoRA Ari can add to a picture. It only works with models of its own family; sdxl and pony share one.</summary>
+internal sealed record LoraEntry(string Name, string File, string Family, string Trigger, double Strength, string About)
+{
+    internal bool Fits(ImageModel m) => m.Family == Family || (m.Checkpoint && Family is "sdxl" or "pony");
 }
 
 /// <summary>One model Ari can draw with. Family decides the workflow: sdxl and pony use a checkpoint; others come in later versions.</summary>

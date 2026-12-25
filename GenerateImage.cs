@@ -23,6 +23,10 @@ public class GenerateImage : Tool
     [Param("Which model to draw with, by name from the list in this tool's description. Pick the one whose note fits the request. Leave out for the first (default).", Optional = true)]
     public string Model = "";
 
+    [Param("LoRAs to add, by name from the list in this tool's description, for example to draw a particular character. None, one or several; " +
+           "each must be for the model's kind. Leave out when none fits.", Optional = true)]
+    public List<string> Loras = new();
+
     [Param("Only true when the owner, in this conversation, plainly asked for something the plugin's Always avoid list blocks. Never on your own initiative.", Optional = true)]
     public bool LiftAvoid;
 
@@ -58,8 +62,15 @@ public class GenerateImage : Tool
     /// <summary>The installed models and what each is good at, so Ari can choose.</summary>
     public override string? DescriptionExtra => ComfyUIPlugin.Current is { State: PluginState.Running, Models.Count: > 0 } p
         ? "Models (pass the name in model), each with how to use it:\n" + string.Join("\n", p.Models.Where(m => !m.Video).Select((m, i) =>
-            $"- {m.Name}{(i == 0 ? " (default)" : "")}" + (m.About.Length > 0 ? $": {m.About}" : "") + $". How to use it: {p.Usage(m)}"))
+            $"- {m.Name}{(i == 0 ? " (default)" : "")}" + (m.About.Length > 0 ? $": {m.About}" : "") + $". How to use it: {p.Usage(m)}")) + LoraList(p)
         : null;
+
+    private static string LoraList(ComfyUIPlugin plugin)
+    {
+        List<LoraEntry> loras = plugin.LoadLoras();
+        return loras.Count == 0 ? "" : "\nLoRAs (pass names in loras; each only works with its kind of model, and two characters' LoRAs together can mix their features):\n" +
+            string.Join("\n", loras.Select(l => $"- {l.Name} ({l.Family} models)" + (l.About.Length > 0 ? $": {l.About}" : "")));
+    }
 
     public override async Task<string> Run()
     {
@@ -89,6 +100,21 @@ public class GenerateImage : Tool
         int height = Height > 0 ? ComfyUIPlugin.Snap(Height) : defaultHeight;
         if (plugin.FindModel(Model) is not { } model)
             return $"Error: there is no model called \"{Model}\". Models: {string.Join(", ", plugin.Models.Select(m => m.Name))}.";
+        List<LoraEntry> known = Loras.Count > 0 ? plugin.LoadLoras() : [];
+        List<LoraEntry> loras = [];
+        foreach (string name in Loras.SelectMany(n => (n ?? "").Split(',')).Select(n => n.Trim().Trim('[', ']', '"', '\'', ' ')).Where(n => n.Length > 0))
+        {
+            if (known.FirstOrDefault(l => l.Name.Equals(name, StringComparison.OrdinalIgnoreCase)) is not { } lora)
+                return $"Error: there is no LoRA called \"{name}\". LoRAs: {string.Join(", ", plugin.LoadLoras().Select(l => l.Name))}.";
+            if (!lora.Fits(model))
+                return $"Error: the {lora.Name} LoRA is for {lora.Family} models and {model.Name} is {model.Family}. Nothing was drawn. Models it fits: " +
+                       $"{string.Join(", ", plugin.Models.Where(lora.Fits).Select(m => m.Name))}.";
+            loras.Add(lora);
+        }
+        // A LoRA only answers to its trigger word, so it is added when the prompt leaves it out.
+        string prompt = Prompt.Trim();
+        foreach (LoraEntry l in loras.Where(l => l.Trigger.Length > 0 && !prompt.Contains(l.Trigger, StringComparison.OrdinalIgnoreCase)))
+            prompt = $"{l.Trigger}, {prompt}";
         double denoise_ = Denoise >= 0 ? Math.Clamp(Denoise, 0.05, 1.0) : 0.75;
         if (model.Checkpoint && NotTags(Prompt) is { } why)
             return $"Error: {model.Name} reads tags, not sentences, and this prompt {why}. Nothing was drawn. Rewrite it as 15-40 short comma-separated tags, " +
@@ -111,7 +137,7 @@ public class GenerateImage : Tool
 
         long seed = Seed >= 0 ? Seed : Random.Shared.Next(1, NEW_SEEDS_BELOW);
 
-        byte[] png = await ComfyRunner.Draw(plugin, model, Prompt.Trim(), negative, steps, width, height, references, denoise_, seed, Cancelled);
+        byte[] png = await ComfyRunner.Draw(plugin, model, prompt, negative, steps, width, height, references, denoise_, seed, Cancelled, loras);
 
         string filename = $"ari-{DateTime.UtcNow:yyyyMMdd-HHmmss-fff}.png";
         await File.WriteAllBytesAsync(Path.Combine(ScratchpadFolder, filename), png, Cancelled);
